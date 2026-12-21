@@ -1229,6 +1229,9 @@ bool exowin_prepare_zip(const char *zip_path,
 		}
 
 		// Copy remaining DOS/ & DRIVERS/ files from exowin3x_base.zip
+		// Capture optional _win3x/DISPDIB.DLL (v4.0.0.483 w/ DisplayDibWindow) for
+		// Windows 3.1 games that omit DISPDIB.DLL or ship older VfW 1.1 v3.50.
+		std::vector<uint8_t> base_dispdib;
 		mz_uint base_cnt = mz_zip_reader_get_num_files(&base_zip);
 		for (mz_uint i = 0; i < base_cnt; i++) {
 			mz_zip_archive_file_stat st;
@@ -1236,6 +1239,12 @@ bool exowin_prepare_zip(const char *zip_path,
 			if (mz_zip_reader_is_file_a_directory(&base_zip, i)) continue;
 			std::string fn = st.m_filename;
 			if (starts_with_ci(fn, "_boot/")) continue;
+			if (starts_with_ci(fn, "_win3x/")) {
+				if (strcasecmp(fn.c_str(), "_win3x/DISPDIB.DLL") == 0) {
+					extract_zip_entry_to_vec(&base_zip, i, base_dispdib);
+				}
+				continue;
+			}
 			if (strcasecmp(fn.c_str(), "IO.SYS") == 0 ||
 			    strcasecmp(fn.c_str(), "MSDOS.SYS") == 0 ||
 			    strcasecmp(fn.c_str(), "COMMAND.COM") == 0) continue;
@@ -1253,16 +1262,45 @@ bool exowin_prepare_zip(const char *zip_path,
 		mz_zip_reader_end(&base_zip);
 		vhd.ensure_dir("TMP");
 
+		bool has_win_sys   = false;
+		bool wrote_dispdib = false;
+
 		// Stream all non-CD files from game_zip directly into FAT32 VHD
 		for (size_t i = 0; i < entries.size(); i++) {
 			if (entries[i].kind != 0) continue;
 			const std::string &rel = entries[i].rel_path;
 			std::string rel_low = to_lower(rel);
+			if (starts_with_ci(rel_low, "windows/system/")) has_win_sys = true;
 
 			// Protect container boot files & skip Pentium-only Encarta ACM codec on 486
 			if (rel_low == "io.sys" || rel_low == "msdos.sys" || rel_low == "command.com" ||
 			    rel_low == "config.sys" || rel_low == "autoexec.bat" ||
 			    ends_with_ci(rel_low, "/vct16151.acm")) {
+				done_bytes += entries[i].uncomp_size;
+				continue;
+			}
+
+			// Upgrade older VfW 1.1 DISPDIB.DLL (lacking DisplayDibWindow) to v4.0.0.483
+			if (rel_low == "windows/system/dispdib.dll" && !base_dispdib.empty()) {
+				std::vector<uint8_t> gdata;
+				if (!extract_zip_entry_to_vec(&game_zip, entries[i].idx, gdata)) {
+					vhd.close_abort();
+					unlink(c_vhd_tmp.c_str());
+					mz_zip_reader_end(&game_zip);
+					snprintf(out->error, sizeof(out->error), "Extract failed: %s", rel.c_str());
+					return false;
+				}
+				static const char kDdw[] = "DisplayDibWindow";
+				bool has_ddw = std::search(gdata.begin(), gdata.end(), kDdw, kDdw + sizeof(kDdw) - 1) != gdata.end();
+				const std::vector<uint8_t> &use_dll = has_ddw ? gdata : base_dispdib;
+				if (!vhd.add_file(rel, use_dll.data(), (uint32_t)use_dll.size(), FAT_ATTR_ARCHIVE, 0x5D92, 0x0000)) {
+					vhd.close_abort();
+					unlink(c_vhd_tmp.c_str());
+					mz_zip_reader_end(&game_zip);
+					snprintf(out->error, sizeof(out->error), "VHD write failed: %s", vhd.last_error().c_str());
+					return false;
+				}
+				wrote_dispdib = true;
 				done_bytes += entries[i].uncomp_size;
 				continue;
 			}
@@ -1324,6 +1362,16 @@ bool exowin_prepare_zip(const char *zip_path,
 			}
 		}
 		mz_zip_reader_end(&game_zip);
+
+		// Install DISPDIB.DLL v4.0.0.483 if game has WINDOWS/SYSTEM/ but omitted DISPDIB.DLL (e.g. Comix Zone)
+		if (has_win_sys && !wrote_dispdib && !base_dispdib.empty()) {
+			if (!vhd.add_file("WINDOWS/SYSTEM/DISPDIB.DLL", base_dispdib.data(), (uint32_t)base_dispdib.size(), FAT_ATTR_ARCHIVE, 0x5D92, 0x0000)) {
+				vhd.close_abort();
+				unlink(c_vhd_tmp.c_str());
+				snprintf(out->error, sizeof(out->error), "VHD write failed (DISPDIB.DLL): %s", vhd.last_error().c_str());
+				return false;
+			}
+		}
 
 		// Detect Mac/PC hybrid ISO9660 (FLAGS & 4) on disc 1
 		bool use_mscdex = false;
