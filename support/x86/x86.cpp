@@ -38,7 +38,10 @@
 #include "../../fpga_io.h"
 #include "../../shmem.h"
 #include "../../ide.h"
+#include "../../cfg.h"
+#include "../../menu.h"
 #include "x86_share.h"
+#include "x86_exowin.h"
 #include "x86.h"
 
 #define FDD0_BASE   0xF200
@@ -213,6 +216,98 @@ typedef struct
 } x86_config;
 
 static x86_config config = {};
+static char active_exowin_zip[1024] = {};
+
+static void make_mister_rel_path(const char *full_path, char *out, size_t out_sz)
+{
+	out[0] = 0;
+	if (!full_path || !full_path[0]) return;
+	const char *root = getRootDir();
+	size_t rlen = strlen(root);
+	if (rlen > 0 && !strncasecmp(full_path, root, rlen))
+	{
+		const char *p = full_path + rlen;
+		while (*p == '/') p++;
+		snprintf(out, out_sz, "%s", p);
+	}
+	else
+	{
+		snprintf(out, out_sz, "%s", full_path);
+	}
+}
+
+static void exowin_osd_progress(const char *title, const char *detail, int cur, int max)
+{
+	ProgressMessage(title, detail, cur, max);
+}
+
+int x86_load_exowin_zip(const char *filename)
+{
+	if (!filename || !filename[0]) return 0;
+
+	char full_zip[1024];
+	snprintf(full_zip, sizeof(full_zip), "%s", getFullPath(filename));
+
+	// Locate exowin3x_base.zip
+	char full_base[1024] = {};
+	const char *base_candidates[5] = {
+		cfg.exowin_base_zip[0] ? cfg.exowin_base_zip : NULL,
+		user_io_make_filepath(HomeDir(), "exowin3x_base.zip"),
+		"games/eXoWin3x/exowin3x_base.zip",
+		"games/Z486/exowin3x_base.zip",
+		"games/AO486/exowin3x_base.zip",
+	};
+	for (int i = 0; i < 5; i++)
+	{
+		if (!base_candidates[i] || !base_candidates[i][0]) continue;
+		if (FileExists(base_candidates[i], 0))
+		{
+			snprintf(full_base, sizeof(full_base), "%s", getFullPath(base_candidates[i]));
+			break;
+		}
+	}
+
+	char full_cache[1024];
+	const char *cdir = cfg.exowin_cache_dir[0] ? cfg.exowin_cache_dir : "cache/exowin3x";
+	if (cdir[0] == '/') snprintf(full_cache, sizeof(full_cache), "%s", cdir);
+	else snprintf(full_cache, sizeof(full_cache), "%s/%s", getRootDir(), cdir);
+
+	char full_home[1024];
+	snprintf(full_home, sizeof(full_home), "%s", getFullPath(HomeDir()));
+
+	exowin_result_t res;
+	if (!exowin_prepare_zip(full_zip, full_base, full_cache, full_home, cfg.exowin_cache_gb, exowin_osd_progress, &res))
+	{
+		ProgressMessage(0, 0, 0, 0);
+		InfoMessage(res.error[0] ? res.error : "Failed to prepare eXoWin3x ZIP", 5000, "eXoWin3x Error");
+		printf("eXoWin3x ZIP error: %s\n", res.error);
+		return 0;
+	}
+
+	snprintf(active_exowin_zip, sizeof(active_exowin_zip), "%s", filename);
+
+	// Mount isolated C: VHD on IDE 0-0, Disc 1 on IDE 1-0, Floppy (if any) on FDD 0
+	memset(config.img_name, 0, sizeof(config.img_name));
+	make_mister_rel_path(res.floppy_path, config.img_name[0], sizeof(config.img_name[0]));
+	make_mister_rel_path(res.c_vhd_path,  config.img_name[2], sizeof(config.img_name[2]));
+	if (res.cd_count > 0)
+	{
+		make_mister_rel_path(res.cd_paths[0], config.img_name[4], sizeof(config.img_name[4]));
+	}
+
+	printf("eXoWin3x mounted [%s]: C=%s CD=%s (%d discs, cached=%d)\n",
+	       res.short_name, config.img_name[2], config.img_name[4], res.cd_count, res.cached ? 1 : 0);
+
+	x86_init();
+
+	char toast[128];
+	if (res.cd_count > 1)
+		snprintf(toast, sizeof(toast), "eXoWin3x: %s (%d CDs%s)", res.short_name, res.cd_count, res.cached ? ", cached" : "");
+	else
+		snprintf(toast, sizeof(toast), "eXoWin3x: %s%s", res.short_name, res.cached ? " (cached)" : "");
+	Info(toast, 2500);
+	return 1;
+}
 
 struct hddInfo* FindHDDInfoBySize(uint64_t size)
 {
@@ -887,6 +982,7 @@ static void x86_poll()
 
 void x86_set_image(int num, char *filename)
 {
+	if (num == 2) active_exowin_zip[0] = 0;
 	memset(config.img_name[num], 0, sizeof(config.img_name[0]));
 	strcpy(config.img_name[num], filename);
 	if (num < 2) fdd_set(num, filename);
@@ -926,7 +1022,7 @@ const char* x86_get_image_name(int num)
 {
 	static char res[32];
 
-	char *name = config.img_name[num];
+	char *name = (num == 2 && active_exowin_zip[0]) ? active_exowin_zip : config.img_name[num];
 	if (!name[0]) return NULL;
 
 	char *p = strrchr(name, '/');
@@ -945,6 +1041,7 @@ const char* x86_get_image_name(int num)
 
 const char* x86_get_image_path(int num)
 {
+	if (num == 2 && active_exowin_zip[0]) return active_exowin_zip;
 	return config.img_name[num];
 }
 
@@ -956,7 +1053,8 @@ char is_x86()
 		if (!strcasecmp(user_io_get_core_name(1), "AO486") ||
 		    !strcasecmp(user_io_get_core_name(1), "PC110") ||
 		    !strcasecmp(user_io_get_core_name(1), "Z486") ||
-		    !strcasecmp(user_io_get_core_name(1), "Z386")
+		    !strcasecmp(user_io_get_core_name(1), "Z386") ||
+		    !strcasecmp(user_io_get_core_name(1), "EXOWIN3X")
 		   )
 			is_x86_type = 1;
 		else

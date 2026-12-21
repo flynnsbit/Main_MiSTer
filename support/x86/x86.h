@@ -7,6 +7,7 @@ void x86_ide_set();
 uint16_t x86_ide_poll();
 
 void x86_set_image(int num, char *filename);
+int  x86_load_exowin_zip(const char *filename);
 const char* x86_get_image_name(int num);
 const char* x86_get_image_path(int num);
 

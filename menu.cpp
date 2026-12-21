@@ -2774,10 +2774,17 @@ void HandleUI(void)
 						if ((is_saturn() && !(fs_Options & SCANO_SAVES)) || is_pce() || is_megacd() || is_3do() || is_x86() || is_pcat286() || is_cdi() || (is_psx() && !(fs_Options & SCANO_SAVES)) || is_neogeo() || (is_marty() && ioctl_index == MARTY_SLOT_CD) || (is_pcfx() && ioctl_index == PCFX_SLOT_CD) || (is_playdia() && ioctl_index == PLAYDIA_SLOT_CD))
 						{
 							//look for CHD too
-							if (!strcasestr(ext, "CHD"))
+							if (!strcasestr(ext, "CHD") && (strlen(fs_pFileExt) + 3 < sizeof(fs_pFileExt)))
 							{
 								strcat(fs_pFileExt, "CHD");
 								strcat(ext, "CHD");
+							}
+
+							// Allow direct eXoWin3x .zip selection on IDE 0-0 (S2)
+							if (is_x86() && ioctl_index == 2 && !strcasestr(ext, "ZIP") && (strlen(fs_pFileExt) + 3 < sizeof(fs_pFileExt)))
+							{
+								strcat(fs_pFileExt, "ZIP");
+								strcat(ext, "ZIP");
 							}
 
 							int num = ScanDirectory(Selected_tmp, SCANF_INIT, fs_pFileExt, 0);
@@ -3111,7 +3118,15 @@ void HandleUI(void)
 
 			else if (is_x86() || is_pcxt() || is_pcat286())
 			{
-				x86_set_image(ioctl_index, selPath);
+				size_t slen = strlen(selPath);
+				if (is_x86() && ioctl_index == 2 && slen > 4 && !strcasecmp(selPath + slen - 4, ".zip"))
+				{
+					if (x86_load_exowin_zip(selPath)) MenuHide();
+				}
+				else
+				{
+					x86_set_image(ioctl_index, selPath);
+				}
 			}
 			else if (is_megacd())
 			{

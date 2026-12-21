@@ -153,6 +153,9 @@ static const ini_var_t ini_vars[] =
 	{ "KEYBOARD_AS_JOYSTICK", (void*)(cfg.keyboard_as_joystick), HEX32ARR, 0, 0xFFFFFFFF },
 	{ "SANITY_CHECK", (void *)(&(cfg.sanity_check)), UINT8, 0, 1 },
 	{ "REMEMBER_LAST_CORE", (void *)(&(cfg.remember_last_core)), UINT8, 0, 1 },
+	{ "EXOWIN_CACHE_GB", (void *)(&(cfg.exowin_cache_gb)), UINT16, 0, 2048 },
+	{ "EXOWIN_CACHE_DIR", (void *)(&(cfg.exowin_cache_dir)), STRING, 0, sizeof(cfg.exowin_cache_dir) - 1 },
+	{ "EXOWIN_BASE_ZIP", (void *)(&(cfg.exowin_base_zip)), STRING, 0, sizeof(cfg.exowin_base_zip) - 1 },
 };
 
 static const int nvars = (int)(sizeof(ini_vars) / sizeof(ini_var_t));
@@ -648,6 +651,9 @@ void cfg_parse()
 	strcpy(cfg.autofire_rates, "10,15,30");
 	strcpy(cfg.screenshot_image_format, "png");
 	cfg.screenshot_info = 1;
+	cfg.exowin_cache_gb = 32;
+	strcpy(cfg.exowin_cache_dir, "cache/exowin3x");
+	cfg.exowin_base_zip[0] = 0;
 
 	ini_parse(altcfg(), video_get_core_mode_name(1));
 	if (has_video_sections && !using_video_section)

@@ -123,6 +123,9 @@ typedef struct {
 	uint16_t wiimote_gyro_timeout;
 	uint8_t wiimote_gyro;
 	uint8_t wiimote_filter;
+	uint16_t exowin_cache_gb;
+	char exowin_cache_dir[256];
+	char exowin_base_zip[256];
 } cfg_t;
 
 extern cfg_t cfg;
