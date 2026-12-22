@@ -126,6 +126,9 @@ typedef struct {
 	uint16_t exowin_cache_gb;
 	char exowin_cache_dir[256];
 	char exowin_base_zip[256];
+	uint16_t exodos_cache_gb;
+	char exodos_cache_dir[256];
+	char exodos_base_zip[256];
 } cfg_t;
 
 extern cfg_t cfg;

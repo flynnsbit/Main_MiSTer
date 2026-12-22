@@ -1046,6 +1046,17 @@ static int write_recv_block(ide_config *ide)
 	if (ide->regs.cmd == 0xFA)
 	{
 		ide->regs.sector_count = 0;
+		const char *req_str = (const char*)ide_buf;
+		if (is_x86() && !strncmp(req_str, "@EXO:", 5))
+		{
+			printf("eXoDOS hypercall: %s\n", req_str);
+			int ok = x86_exo_hypercall(req_str);
+			ide->state = IDE_STATE_IDLE;
+			ide->regs.error = ok ? 0 : 0x04;
+			ide->regs.status = ATA_STATUS_RDY | ATA_STATUS_IRQ | (ok ? 0 : ATA_STATUS_ERR);
+			ide_set_regs(ide);
+			return 0;
+		}
 		char* filename = user_io_make_filepath(HomeDir(), (char*)ide_buf);
 		int drvnum = (ide->regs.head == 1) ? 0 : (ide->regs.head == 2) ? 1 : (ide->drive[ide->regs.drv].drvnum + 2);
 

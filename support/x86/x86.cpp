@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <fcntl.h>
@@ -42,6 +43,7 @@
 #include "../../menu.h"
 #include "x86_share.h"
 #include "x86_exowin.h"
+#include "x86_exodos.h"
 #include "x86.h"
 
 #define FDD0_BASE   0xF200
@@ -217,6 +219,17 @@ typedef struct
 
 static x86_config config = {};
 static char active_exowin_zip[1024] = {};
+static char active_exo_cache_dir[1024] = {};
+static char active_exo_source_zip[1024] = {};
+static char active_exo_cds[EXODOS_MAX_DISCS][1024] = {};
+static int  active_exo_cd_count = 0;
+static int  active_exo_cd_idx = 0;
+static char active_exo_floppies[EXODOS_MAX_DISCS][1024] = {};
+static int  active_exo_floppy_count = 0;
+static int  active_exo_floppy_idx = 0;
+
+static void fdd_set(int num, char *filename);
+static void hdd_set(int num, char *filename);
 
 static void make_mister_rel_path(const char *full_path, char *out, size_t out_sz)
 {
@@ -241,6 +254,126 @@ static void exowin_osd_progress(const char *title, const char *detail, int cur, 
 	ProgressMessage(title, detail, cur, max);
 }
 
+static bool exo_cb_mount_image(void *, int drvnum, const char *host_path)
+{
+	if (drvnum < 0 || drvnum >= 6) return false;
+	char rel[1024] = {};
+	if (host_path && host_path[0]) make_mister_rel_path(host_path, rel, sizeof(rel));
+	memset(config.img_name[drvnum], 0, sizeof(config.img_name[0]));
+	snprintf(config.img_name[drvnum], sizeof(config.img_name[0]), "%s", rel);
+	printf("eXoDOS hot-mount drv=%d path=%s\n", drvnum, rel);
+	if (drvnum < 2) fdd_set(drvnum, rel);
+	else hdd_set(drvnum - 2, rel);
+	return true;
+}
+
+static void exo_cb_set_disc_queue(void *, bool is_floppy, const char **paths, int count)
+{
+	if (is_floppy)
+	{
+		active_exo_floppy_count = 0;
+		active_exo_floppy_idx = 0;
+		for (int i = 0; i < count && i < EXODOS_MAX_DISCS; i++)
+		{
+			snprintf(active_exo_floppies[i], sizeof(active_exo_floppies[i]), "%s", paths[i]);
+			active_exo_floppy_count++;
+		}
+	}
+	else
+	{
+		active_exo_cd_count = 0;
+		active_exo_cd_idx = 0;
+		for (int i = 0; i < count && i < EXODOS_MAX_DISCS; i++)
+		{
+			snprintf(active_exo_cds[i], sizeof(active_exo_cds[i]), "%s", paths[i]);
+			active_exo_cd_count++;
+		}
+	}
+}
+
+static void exo_cb_set_midi_mode(void *, const char *mode)
+{
+	if (!mode) return;
+	if (!strcasecmp(mode, "mt32")) user_io_status_set("[86]", 1);
+	else if (!strcasecmp(mode, "fluidsynth")) user_io_status_set("[86]", 0);
+}
+
+static void exo_cb_set_cycles(void *, const char *cycles_val)
+{
+	if (!cycles_val || !cycles_val[0]) return;
+	// Also sync OSD CPU Speed status[100:98] (0=Full,1=56,2=30,3=15,4=6,5=5,6=4,7=3)
+	uint32_t spd = 0;
+	if (strncasecmp(cycles_val, "max", 3) && strncasecmp(cycles_val, "auto", 4))
+	{
+		const char *p = cycles_val;
+		while (*p && !isdigit((unsigned char)*p)) p++;
+		if (*p)
+		{
+			int cyc = atoi(p);
+			if (cyc >= 40000) spd = 0;
+			else if (cyc >= 20000) spd = 1;
+			else if (cyc >= 10000) spd = 2;
+			else if (cyc >= 5000)  spd = 3;
+			else if (cyc >= 2500)  spd = 4;
+			else if (cyc >= 1200)  spd = 5;
+			else if (cyc >= 600)   spd = 6;
+			else if (cyc > 0)      spd = 7;
+		}
+	}
+	user_io_status_set("[100:98]", spd);
+}
+
+static void exo_cb_request_boot(void *, char boot_drive)
+{
+	user_io_status_set("[33:32]", (boot_drive == 'a' || boot_drive == 'b') ? 1 : 2);
+	x86_init();
+}
+
+static void exo_cb_request_exit(void *)
+{
+	sync();
+	Info("eXoDOS exited (press F12 for menu)", 2500);
+}
+
+int x86_exo_hypercall(const char *pkt)
+{
+	static const exo_hypercall_ops_t ops = {
+		NULL,
+		exo_cb_mount_image,
+		exo_cb_set_disc_queue,
+		exo_cb_set_midi_mode,
+		exo_cb_set_cycles,
+		exo_cb_request_boot,
+		exo_cb_request_exit,
+	};
+	char err[256] = {};
+	bool ok = exodos_handle_hypercall(pkt, active_exo_cache_dir, active_exo_source_zip, &ops, err, sizeof(err));
+	if (!ok && err[0]) printf("eXoDOS hypercall error: %s\n", err);
+	return ok ? 1 : 0;
+}
+
+int x86_exo_next_cd()
+{
+	if (active_exo_cd_count <= 1) return 0;
+	active_exo_cd_idx = (active_exo_cd_idx + 1) % active_exo_cd_count;
+	exo_cb_mount_image(NULL, 4, active_exo_cds[active_exo_cd_idx]);
+	char toast[128];
+	snprintf(toast, sizeof(toast), "CD Disc %d/%d", active_exo_cd_idx + 1, active_exo_cd_count);
+	Info(toast, 2000);
+	return 1;
+}
+
+int x86_exo_next_floppy()
+{
+	if (active_exo_floppy_count <= 1) return 0;
+	active_exo_floppy_idx = (active_exo_floppy_idx + 1) % active_exo_floppy_count;
+	exo_cb_mount_image(NULL, 0, active_exo_floppies[active_exo_floppy_idx]);
+	char toast[128];
+	snprintf(toast, sizeof(toast), "Floppy Disk %d/%d", active_exo_floppy_idx + 1, active_exo_floppy_count);
+	Info(toast, 2000);
+	return 1;
+}
+
 int x86_load_exowin_zip(const char *filename)
 {
 	if (!filename || !filename[0]) return 0;
@@ -248,7 +381,114 @@ int x86_load_exowin_zip(const char *filename)
 	char full_zip[1024];
 	snprintf(full_zip, sizeof(full_zip), "%s", getFullPath(filename));
 
-	// Locate exowin3x_base.zip
+	char full_home[1024];
+	snprintf(full_home, sizeof(full_home), "%s", getFullPath(HomeDir()));
+
+	// Auto-detect eXoDOS vs eXoWin3x from zip structure & !dos / !win3x configs
+	exo_zip_kind_t kind = exo_detect_zip_kind(full_zip, full_home);
+	if (kind == EXO_KIND_DOS)
+	{
+		char full_base[1024] = {};
+		const char *base_candidates[6] = {
+			cfg.exodos_base_zip[0] ? cfg.exodos_base_zip : NULL,
+			user_io_make_filepath(HomeDir(), "exodos_base.zip"),
+			"games/eXoDOS/exodos_base.zip",
+			"games/Z486/exodos_base.zip",
+			"games/AO486/exodos_base.zip",
+			user_io_make_filepath(HomeDir(), "exowin3x_base.zip"),
+		};
+		for (int i = 0; i < 6; i++)
+		{
+			if (!base_candidates[i] || !base_candidates[i][0]) continue;
+			if (FileExists(base_candidates[i], 0))
+			{
+				snprintf(full_base, sizeof(full_base), "%s", getFullPath(base_candidates[i]));
+				break;
+			}
+		}
+
+		char full_cache[1024];
+		const char *cdir = cfg.exodos_cache_dir[0] ? cfg.exodos_cache_dir : "cache/exodos";
+		if (cdir[0] == '/') snprintf(full_cache, sizeof(full_cache), "%s", cdir);
+		else snprintf(full_cache, sizeof(full_cache), "%s/%s", getRootDir(), cdir);
+
+		exodos_result_t res;
+		if (!exodos_prepare_zip(full_zip, full_base, full_cache, full_home, cfg.exodos_cache_gb, exowin_osd_progress, &res))
+		{
+			ProgressMessage(0, 0, 0, 0);
+			InfoMessage(res.error[0] ? res.error : "Failed to prepare eXoDOS ZIP", 5000, "eXoDOS Error");
+			printf("eXoDOS ZIP error: %s\n", res.error);
+			return 0;
+		}
+
+		snprintf(active_exowin_zip, sizeof(active_exowin_zip), "%s", filename);
+		snprintf(active_exo_cache_dir, sizeof(active_exo_cache_dir), "%s", res.game_cache_dir);
+		snprintf(active_exo_source_zip, sizeof(active_exo_source_zip), "%s", res.source_zip_path);
+
+		// Register CD & floppy queues for live multi-disc swapping
+		active_exo_cd_count = 0;
+		active_exo_cd_idx = 0;
+		for (int i = 0; i < res.cd_count && i < EXODOS_MAX_DISCS; i++)
+		{
+			snprintf(active_exo_cds[i], sizeof(active_exo_cds[i]), "%s", res.cd_paths[i]);
+			active_exo_cd_count++;
+		}
+		active_exo_floppy_count = 0;
+		active_exo_floppy_idx = 0;
+		for (int i = 0; i < res.floppy_count && i < EXODOS_MAX_DISCS; i++)
+		{
+			snprintf(active_exo_floppies[i], sizeof(active_exo_floppies[i]), "%s", res.floppy_paths[i]);
+			active_exo_floppy_count++;
+		}
+
+		// Auto-configure z486 FPGA hardware profile directly from dosbox.conf!
+		// 1. Video Card: 0=ET4000AX, 1=S3 Trio64, 2=S3 Vision864, 3=Standard VGA
+		uint32_t vcard = 1; // S3 Trio64 default (93% of eXoDOS)
+		if (!strcasecmp(res.machine, "svga_et4000") || !strcasecmp(res.machine, "svga_et3000")) vcard = 0;
+		else if (!strcasecmp(res.machine, "vgaonly")) vcard = 3;
+		user_io_status_set("[116:115]", vcard);
+
+		// 2. Gravis UltraSound: status[117] = 0 (On), 1 (Off)
+		user_io_status_set("[117]", res.gus_enabled ? 0 : 1);
+
+		// 3. RAM Size: status[62:61] (0=64MB, 1=128MB, 2=16MB, 3=32MB)
+		uint32_t ram_sel = (res.memsize_mb <= 16) ? 2 : (res.memsize_mb <= 32) ? 3 : 0;
+		user_io_status_set("[62:61]", ram_sel);
+
+		// 4. CPU Speed from cycles=
+		exo_cb_set_cycles(NULL, res.cycles);
+
+		// 5. MT32-Pi synth mode
+		exo_cb_set_midi_mode(NULL, res.mididevice);
+
+		// 6. Boot order: Floppy (1) for PC-booters, Hard Disk (2) for standard DOS games
+		//    (prevents non-bootable data floppies in A: from intercepting C: boot!)
+		user_io_status_set("[33:32]", res.boot_floppy ? 1 : 2);
+
+		// Mount isolated C: VHD on IDE 0-0, Disc 1 on IDE 1-0, Floppy 1 on FDD 0
+		memset(config.img_name, 0, sizeof(config.img_name));
+		if (res.floppy_count > 0)
+			make_mister_rel_path(res.floppy_paths[0], config.img_name[0], sizeof(config.img_name[0]));
+		if (res.c_vhd_path[0])
+			make_mister_rel_path(res.c_vhd_path, config.img_name[2], sizeof(config.img_name[2]));
+		if (res.cd_count > 0)
+			make_mister_rel_path(res.cd_paths[0], config.img_name[4], sizeof(config.img_name[4]));
+
+		printf("eXoDOS mounted [%s]: C=%s (%s) CD=%s (%d) FDD=%s (%d) GUS=%d SB=I%d cached=%d\n",
+		       res.short_name, config.img_name[2], res.is_fat16 ? "FAT16" : "FAT32",
+		       config.img_name[4], res.cd_count, config.img_name[0], res.floppy_count,
+		       res.gus_enabled ? 1 : 0, res.sb_irq, res.cached ? 1 : 0);
+
+		x86_init();
+
+		char toast[128];
+		snprintf(toast, sizeof(toast), "eXoDOS: %s%s%s", res.short_name,
+		         res.is_fat16 ? " [FAT16]" : "", res.cached ? " (cached)" : "");
+		Info(toast, 2500);
+		return 1;
+	}
+
+	// eXoWin3x path
 	char full_base[1024] = {};
 	const char *base_candidates[5] = {
 		cfg.exowin_base_zip[0] ? cfg.exowin_base_zip : NULL,
@@ -272,9 +512,6 @@ int x86_load_exowin_zip(const char *filename)
 	if (cdir[0] == '/') snprintf(full_cache, sizeof(full_cache), "%s", cdir);
 	else snprintf(full_cache, sizeof(full_cache), "%s/%s", getRootDir(), cdir);
 
-	char full_home[1024];
-	snprintf(full_home, sizeof(full_home), "%s", getFullPath(HomeDir()));
-
 	exowin_result_t res;
 	if (!exowin_prepare_zip(full_zip, full_base, full_cache, full_home, cfg.exowin_cache_gb, exowin_osd_progress, &res))
 	{
@@ -285,6 +522,19 @@ int x86_load_exowin_zip(const char *filename)
 	}
 
 	snprintf(active_exowin_zip, sizeof(active_exowin_zip), "%s", filename);
+	active_exo_cache_dir[0] = 0;
+	active_exo_source_zip[0] = 0;
+	active_exo_cd_count = 0;
+	active_exo_floppy_count = 0;
+	for (int i = 0; i < res.cd_count && i < EXODOS_MAX_DISCS; i++)
+	{
+		snprintf(active_exo_cds[i], sizeof(active_exo_cds[i]), "%s", res.cd_paths[i]);
+		active_exo_cd_count++;
+	}
+
+	// Ensure S3 Trio64 & Hard Disk boot for eXoWin3x
+	user_io_status_set("[116:115]", 1);
+	user_io_status_set("[33:32]", 2);
 
 	// Mount isolated C: VHD on IDE 0-0, Disc 1 on IDE 1-0, Floppy (if any) on FDD 0
 	memset(config.img_name, 0, sizeof(config.img_name));
@@ -728,7 +978,14 @@ void x86_init(int core_start)
 		mem_set(0xA0000, 0xFF, 0x60000); // Fill UMA (640 kb - 1 Mb) with 0xFF
 		mem_set(0xA0000, 0x00, 0x20000); // Clear Video RAM
 		mem_set(0xCE000, 0x00, 0x2000);  // Clear shr_rgn
-		load_rom(user_io_make_filepath(home, "boot1.rom"), 0xC0000); // Video BIOS ROM
+		// Automatically select matching VGA BIOS ROM for Video Card OSD setting (status[116:115])
+		uint32_t vcard = user_io_status_get("[116:115]");
+		const char *vbios_name = "boot1.rom";
+		if (vcard == 1 && FileExists(user_io_make_filepath(home, "s3-trio64.rom"), 0))
+			vbios_name = "s3-trio64.rom";
+		else if (vcard == 2 && FileExists(user_io_make_filepath(home, "s3-vision864.rom"), 0))
+			vbios_name = "s3-vision864.rom";
+		load_rom(user_io_make_filepath(home, vbios_name), 0xC0000); // Video BIOS ROM
 		load_rom(user_io_make_filepath(home, "boot0.rom"), 0xF0000); // BIOS ROM
 	}
 
@@ -1054,7 +1311,8 @@ char is_x86()
 		    !strcasecmp(user_io_get_core_name(1), "PC110") ||
 		    !strcasecmp(user_io_get_core_name(1), "Z486") ||
 		    !strcasecmp(user_io_get_core_name(1), "Z386") ||
-		    !strcasecmp(user_io_get_core_name(1), "EXOWIN3X")
+		    !strcasecmp(user_io_get_core_name(1), "EXOWIN3X") ||
+		    !strcasecmp(user_io_get_core_name(1), "EXODOS")
 		   )
 			is_x86_type = 1;
 		else

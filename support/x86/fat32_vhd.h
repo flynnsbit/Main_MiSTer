@@ -43,6 +43,20 @@ inline uint16_t fat_pack_time(int hour, int min, int sec)
 // if it does not already end with a "conectix" VHD footer.
 bool vhd_append_footer(const char *path, uint64_t *out_raw_size = NULL);
 
+// Build a genuine 1.44 MB (or 2.88 MB if > 1.38 MB) FAT12 floppy image from a host directory.
+// Used for DOSBox `mount a <dir> -t floppy` (e.g. Lemmings 2, Wonderland) and @EXO:MOUNT.
+bool build_fat12_floppy_from_dir(const char *src_dir,
+                                 const char *out_img_path,
+                                 const char *volume_label = "EXOFLOPPY",
+                                 std::string *err_out = NULL);
+
+// Build a genuine ISO9660 CD-ROM image from a host directory with exact volume label.
+// Used for DOSBox `mount d <dir> -t cdrom -label <VOL>` and @EXO:MOUNT.
+bool build_iso9660_from_dir(const char *src_dir,
+                            const char *out_iso_path,
+                            const char *volume_label = "EXOCD",
+                            std::string *err_out = NULL);
+
 typedef void (*fat32_progress_fn)(void *opaque, uint64_t cur, uint64_t max);
 
 // Pure C++14 FAT32 Fixed-VHD image builder.
@@ -60,6 +74,16 @@ public:
 	          const uint8_t vbr0_512[512],
 	          const uint8_t vbr2_512[512],
 	          const char *volume_label = "EXOWIN3X");
+
+	// Initialize a new FAT16 VHD image (32..1984 MiB) using MS-DOS 7.1 MBR + FAT16 VBR.
+	// Matches DOSBox/MS-DOS 6.22 FAT16 semantics (preserving INT 25h compatibility).
+	bool init_fat16(const char *vhd_path,
+	                uint32_t size_mb,
+	                const uint8_t mbr_512[512],
+	                const uint8_t vbr16_512[512],
+	                const char *volume_label = "EXODOS");
+
+	bool is_fat16() const { return is_fat16_; }
 
 	// Flush all directories, FAT1/FAT2, FSInfo, pad to raw_size_, and append 512-byte VHD footer.
 	bool finalize(fat32_progress_fn progress_cb = NULL, void *progress_opaque = NULL);
@@ -114,17 +138,21 @@ private:
 	std::string path_;
 	std::string err_;
 	bool finalized_;
+	bool is_fat16_;
 
 	uint64_t raw_size_;
-	uint32_t part_lba_;        // 2048 (1 MiB)
+	uint32_t part_lba_;        // 2048 (FAT32) or 63 (FAT16)
 	uint32_t part_sectors_;
-	uint32_t reserved_sectors_; // 32
+	uint32_t reserved_sectors_; // 32 (FAT32) or 1 (FAT16)
 	uint32_t num_fats_;         // 2
 	uint32_t spc_;              // sectors per cluster
 	uint32_t cluster_bytes_;    // spc_ * 512
 	uint32_t fat_sectors_;
+	uint32_t root_ent_cnt_;     // 0 (FAT32) or 512 (FAT16)
+	uint32_t root_dir_lba_;     // FAT16 fixed root directory LBA
+	uint32_t root_dir_sectors_; // FAT16 fixed root directory sectors (32)
 	uint32_t total_clusters_;
-	uint32_t data_start_lba_;   // part_lba_ + reserved_sectors_ + num_fats_ * fat_sectors_
+	uint32_t data_start_lba_;   // part_lba_ + reserved_sectors_ + num_fats_ * fat_sectors_ + root_dir_sectors_
 	uint32_t next_free_cluster_;
 
 	std::vector<uint32_t> fat_;

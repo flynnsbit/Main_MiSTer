@@ -156,6 +156,9 @@ static const ini_var_t ini_vars[] =
 	{ "EXOWIN_CACHE_GB", (void *)(&(cfg.exowin_cache_gb)), UINT16, 0, 2048 },
 	{ "EXOWIN_CACHE_DIR", (void *)(&(cfg.exowin_cache_dir)), STRING, 0, sizeof(cfg.exowin_cache_dir) - 1 },
 	{ "EXOWIN_BASE_ZIP", (void *)(&(cfg.exowin_base_zip)), STRING, 0, sizeof(cfg.exowin_base_zip) - 1 },
+	{ "EXODOS_CACHE_GB", (void *)(&(cfg.exodos_cache_gb)), UINT16, 0, 2048 },
+	{ "EXODOS_CACHE_DIR", (void *)(&(cfg.exodos_cache_dir)), STRING, 0, sizeof(cfg.exodos_cache_dir) - 1 },
+	{ "EXODOS_BASE_ZIP", (void *)(&(cfg.exodos_base_zip)), STRING, 0, sizeof(cfg.exodos_base_zip) - 1 },
 };
 
 static const int nvars = (int)(sizeof(ini_vars) / sizeof(ini_var_t));
@@ -654,6 +657,9 @@ void cfg_parse()
 	cfg.exowin_cache_gb = 32;
 	strcpy(cfg.exowin_cache_dir, "cache/exowin3x");
 	cfg.exowin_base_zip[0] = 0;
+	cfg.exodos_cache_gb = 32;
+	strcpy(cfg.exodos_cache_dir, "cache/exodos");
+	cfg.exodos_base_zip[0] = 0;
 
 	ini_parse(altcfg(), video_get_core_mode_name(1));
 	if (has_video_sections && !using_video_section)

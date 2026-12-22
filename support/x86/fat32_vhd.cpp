@@ -7,6 +7,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <dirent.h>
 #endif
 
 static inline void put_le16(uint8_t *p, uint16_t v)
@@ -139,9 +140,10 @@ bool vhd_append_footer(const char *path, uint64_t *out_raw_size)
 }
 
 Fat32VhdWriter::Fat32VhdWriter()
-	: fp_(NULL), finalized_(false), raw_size_(0), part_lba_(2048), part_sectors_(0),
+	: fp_(NULL), finalized_(false), is_fat16_(false), raw_size_(0), part_lba_(2048), part_sectors_(0),
 	  reserved_sectors_(32), num_fats_(2), spc_(8), cluster_bytes_(4096),
-	  fat_sectors_(0), total_clusters_(0), data_start_lba_(0), next_free_cluster_(3),
+	  fat_sectors_(0), root_ent_cnt_(0), root_dir_lba_(0), root_dir_sectors_(0),
+	  total_clusters_(0), data_start_lba_(0), next_free_cluster_(3),
 	  streaming_(false), stream_remaining_(0), stream_cur_cluster_(0),
 	  stream_off_in_cluster_(0), stream_first_cluster_(0), stream_total_size_(0),
 	  stream_attr_(0), stream_date_(0), stream_time_(0),
@@ -243,14 +245,15 @@ uint32_t Fat32VhdWriter::alloc_cluster()
 		}
 	}
 	// Wrap-around scan (in case clusters were freed on overwrite)
-	for (uint32_t c = 3; c < total_clusters_ + 2; c++) {
+	uint32_t min_c = is_fat16_ ? 2 : 3;
+	for (uint32_t c = min_c; c < total_clusters_ + 2; c++) {
 		if (fat_[c] == 0) {
 			fat_[c] = 0x0FFFFFFF;
 			next_free_cluster_ = c + 1;
 			return c;
 		}
 	}
-	err_ = "FAT32 VHD out of free clusters";
+	err_ = is_fat16_ ? "FAT16 VHD out of free clusters" : "FAT32 VHD out of free clusters";
 	return 0;
 }
 
@@ -274,6 +277,10 @@ bool Fat32VhdWriter::init(const char *vhd_path,
                           const char *volume_label)
 {
 	close_abort();
+	is_fat16_ = false;
+	root_ent_cnt_ = 0;
+	root_dir_lba_ = 0;
+	root_dir_sectors_ = 0;
 	path_ = vhd_path;
 	if (size_mb < 96) size_mb = 96;
 	if (size_mb > 3800) size_mb = 3800;
@@ -409,6 +416,132 @@ bool Fat32VhdWriter::init(const char *vhd_path,
 	dirs_.clear();
 	DirNode root;
 	root.first_cluster = 2;
+	root.parent_cluster = 0;
+	root.dirty = true;
+	uint8_t vol_ent[32];
+	memset(vol_ent, 0, 32);
+	memcpy(vol_ent, lbl, 11);
+	vol_ent[11] = FAT_ATTR_VOLID;
+	root.raw_entries.insert(root.raw_entries.end(), vol_ent, vol_ent + 32);
+	dirs_[""] = root;
+
+	return true;
+}
+
+bool Fat32VhdWriter::init_fat16(const char *vhd_path,
+                                uint32_t size_mb,
+                                const uint8_t mbr_512[512],
+                                const uint8_t vbr16_512[512],
+                                const char *volume_label)
+{
+	close_abort();
+	is_fat16_ = true;
+	path_ = vhd_path;
+	if (size_mb < 32) size_mb = 32;
+	if (size_mb > 1984) size_mb = 1984;
+
+	raw_size_ = (uint64_t)size_mb * 1024ULL * 1024ULL;
+	part_lba_ = 63; // Classic DOS track-aligned start
+	part_sectors_ = (uint32_t)((raw_size_ / 512ULL) - part_lba_);
+	reserved_sectors_ = 1;
+	num_fats_ = 2;
+	root_ent_cnt_ = 512;
+	root_dir_sectors_ = (root_ent_cnt_ * 32 + 511) / 512; // 32 sectors
+
+	// Pick spc so total_clusters lies strictly inside FAT16 bounds [4085..65520]
+	if (size_mb <= 128)       spc_ = 4;  // 2 KB clusters
+	else if (size_mb <= 256)  spc_ = 8;  // 4 KB clusters
+	else if (size_mb <= 512)  spc_ = 16; // 8 KB clusters
+	else if (size_mb <= 1024) spc_ = 32; // 16 KB clusters
+	else                      spc_ = 64; // 32 KB clusters
+	cluster_bytes_ = spc_ * 512;
+
+	uint32_t data_sec = part_sectors_ - reserved_sectors_ - root_dir_sectors_;
+	fat_sectors_ = 1;
+	for (int iter = 0; iter < 8; iter++) {
+		uint32_t avail = data_sec - num_fats_ * fat_sectors_;
+		uint32_t clus = avail / spc_;
+		uint32_t needed = ((clus + 2) * 2 + 511) / 512;
+		if (needed == fat_sectors_) break;
+		fat_sectors_ = needed;
+	}
+	total_clusters_ = (data_sec - num_fats_ * fat_sectors_) / spc_;
+	if (total_clusters_ > 65520) total_clusters_ = 65520;
+	root_dir_lba_ = part_lba_ + reserved_sectors_ + num_fats_ * fat_sectors_;
+	data_start_lba_ = root_dir_lba_ + root_dir_sectors_;
+
+	fp_ = fopen(vhd_path, "w+b");
+	if (!fp_) {
+		err_ = std::string("Cannot create FAT16 VHD: ") + vhd_path;
+		return false;
+	}
+	wr_buf_.resize(VHD_WR_BUF_CAP);
+	wr_buf_base_ = 0;
+	wr_buf_len_ = 0;
+	file_written_end_ = 0;
+
+	// 1. Write MBR at LBA 0 (partition type 0x06 = FAT16 > 32MB)
+	uint8_t mbr[512];
+	memcpy(mbr, mbr_512, 512);
+	memset(mbr + 446, 0, 64);
+	mbr[446 + 0] = 0x80; // Active
+	mbr[446 + 1] = 0x01; // CHS start head 1
+	mbr[446 + 2] = 0x01; // CHS start sec 1
+	mbr[446 + 3] = 0x00; // CHS start cyl 0
+	mbr[446 + 4] = 0x06; // FAT16B
+	mbr[446 + 5] = 0xFE; // CHS end
+	mbr[446 + 6] = 0xFF;
+	mbr[446 + 7] = 0xFF;
+	put_le32(mbr + 446 + 8, part_lba_);
+	put_le32(mbr + 446 + 12, part_sectors_);
+	mbr[510] = 0x55;
+	mbr[511] = 0xAA;
+	if (!write_at(0, mbr, 512)) return false;
+
+	// 2. Patch FAT16 BPB into vbr16_512 and write at part_lba_
+	uint8_t vbr[512];
+	memcpy(vbr, vbr16_512, 512);
+	memcpy(vbr + 3, "MSWIN4.1", 8);
+	put_le16(vbr + 11, 512);
+	vbr[13] = (uint8_t)spc_;
+	put_le16(vbr + 14, (uint16_t)reserved_sectors_);
+	vbr[16] = (uint8_t)num_fats_;
+	put_le16(vbr + 17, (uint16_t)root_ent_cnt_);
+	put_le16(vbr + 19, (part_sectors_ < 65536) ? (uint16_t)part_sectors_ : 0);
+	vbr[21] = 0xF8;
+	put_le16(vbr + 22, (uint16_t)fat_sectors_);
+	put_le16(vbr + 24, 63);
+	put_le16(vbr + 26, 16);
+	put_le32(vbr + 28, part_lba_);
+	put_le32(vbr + 32, (part_sectors_ >= 65536) ? part_sectors_ : 0);
+	vbr[36] = 0x80; // BIOS drive num
+	vbr[37] = 0x00;
+	vbr[38] = 0x29; // Extended boot signature
+	put_le32(vbr + 39, 0x45584F16);
+	char lbl[11];
+	memset(lbl, ' ', 11);
+	if (volume_label) {
+		for (int i = 0; i < 11 && volume_label[i]; i++)
+			lbl[i] = (char)toupper((unsigned char)volume_label[i]);
+	}
+	memcpy(vbr + 43, lbl, 11);
+	memcpy(vbr + 54, "FAT16   ", 8);
+	vbr[510] = 0x55;
+	vbr[511] = 0xAA;
+
+	uint64_t part_off = (uint64_t)part_lba_ * 512ULL;
+	if (!write_at(part_off, vbr, 512)) return false;
+
+	// 3. Initialize FAT in memory (cluster 2 is first data cluster -> IO.SYS!)
+	fat_.assign(total_clusters_ + 2, 0);
+	fat_[0] = 0xFFF8;
+	fat_[1] = 0xFFFF;
+	next_free_cluster_ = 2;
+
+	// 4. Initialize fixed root directory node (first_cluster = 0 marks fixed FAT16 root)
+	dirs_.clear();
+	DirNode root;
+	root.first_cluster = 0;
 	root.parent_cluster = 0;
 	root.dirty = true;
 	uint8_t vol_ent[32];
@@ -645,7 +778,9 @@ Fat32VhdWriter::DirNode *Fat32VhdWriter::get_or_create_dir(const std::string &di
 	// Create child DirNode with "." and ".." entries
 	DirNode node;
 	node.first_cluster = clus;
-	node.parent_cluster = (parent->first_cluster == 2) ? 0 : parent->first_cluster;
+	node.parent_cluster = is_fat16_
+		? ((parent->first_cluster == 0) ? 0 : parent->first_cluster)
+		: ((parent->first_cluster == 2) ? 0 : parent->first_cluster);
 	node.dirty = true;
 
 	uint8_t dot[32], dotdot[32];
@@ -856,6 +991,21 @@ bool Fat32VhdWriter::add_file(const std::string &rel_path,
 
 bool Fat32VhdWriter::flush_dir(DirNode &dir)
 {
+	if (is_fat16_ && dir.first_cluster == 0) {
+		// Fixed FAT16 root directory area
+		size_t root_bytes = (size_t)root_dir_sectors_ * 512;
+		if (dir.raw_entries.size() > root_bytes) {
+			err_ = "FAT16 root directory exceeded 512 entries";
+			return false;
+		}
+		std::vector<uint8_t> rbuf(root_bytes, 0);
+		if (!dir.raw_entries.empty())
+			memcpy(rbuf.data(), dir.raw_entries.data(), dir.raw_entries.size());
+		if (!write_at((uint64_t)root_dir_lba_ * 512ULL, rbuf.data(), root_bytes)) return false;
+		dir.dirty = false;
+		return true;
+	}
+
 	// Ensure trailing 32-byte zero terminator exists
 	size_t total_bytes = dir.raw_entries.size() + 32;
 	uint32_t needed_clusters = (uint32_t)((total_bytes + cluster_bytes_ - 1) / cluster_bytes_);
@@ -903,33 +1053,42 @@ bool Fat32VhdWriter::finalize(fat32_progress_fn progress_cb, void *progress_opaq
 		if (!flush_dir(it->second)) return false;
 	}
 
-	// 2. Compute exact free cluster count & next free cluster for FSInfo
-	uint32_t free_count = 0;
-	uint32_t first_free = 0xFFFFFFFF;
-	for (uint32_t c = 2; c < total_clusters_ + 2; c++) {
-		if ((fat_[c] & 0x0FFFFFFF) == 0) {
-			free_count++;
-			if (first_free == 0xFFFFFFFF) first_free = c;
-		}
-	}
-
-	// 3. Write FSInfo at sector 1 and backup at sector 7
-	uint8_t fsi[512];
-	memset(fsi, 0, 512);
-	put_le32(fsi + 0, 0x41615252);   // LeadSig "RRaA"
-	put_le32(fsi + 484, 0x61417272); // StrucSig "rrAa"
-	put_le32(fsi + 488, free_count);
-	put_le32(fsi + 492, first_free);
-	put_le32(fsi + 508, 0xAA550000); // TrailSig
 	uint64_t part_off = (uint64_t)part_lba_ * 512ULL;
-	if (!write_at(part_off + 1 * 512ULL, fsi, 512)) return false;
-	if (!write_at(part_off + 7 * 512ULL, fsi, 512)) return false;
+	if (!is_fat16_) {
+		// 2. Compute exact free cluster count & next free cluster for FSInfo
+		uint32_t free_count = 0;
+		uint32_t first_free = 0xFFFFFFFF;
+		for (uint32_t c = 2; c < total_clusters_ + 2; c++) {
+			if ((fat_[c] & 0x0FFFFFFF) == 0) {
+				free_count++;
+				if (first_free == 0xFFFFFFFF) first_free = c;
+			}
+		}
+
+		// 3. Write FSInfo at sector 1 and backup at sector 7
+		uint8_t fsi[512];
+		memset(fsi, 0, 512);
+		put_le32(fsi + 0, 0x41615252);   // LeadSig "RRaA"
+		put_le32(fsi + 484, 0x61417272); // StrucSig "rrAa"
+		put_le32(fsi + 488, free_count);
+		put_le32(fsi + 492, first_free);
+		put_le32(fsi + 508, 0xAA550000); // TrailSig
+		if (!write_at(part_off + 1 * 512ULL, fsi, 512)) return false;
+		if (!write_at(part_off + 7 * 512ULL, fsi, 512)) return false;
+	}
 
 	// 4. Write FAT1 and FAT2
 	size_t fat_bytes = (size_t)fat_sectors_ * 512;
 	std::vector<uint8_t> fat_raw(fat_bytes, 0);
-	for (size_t c = 0; c < fat_.size() && (c * 4 + 4) <= fat_bytes; c++) {
-		put_le32(fat_raw.data() + c * 4, fat_[c]);
+	if (is_fat16_) {
+		for (size_t c = 0; c < fat_.size() && (c * 2 + 2) <= fat_bytes; c++) {
+			uint16_t v = (fat_[c] >= 0x0FFFFFF8) ? 0xFFFF : (uint16_t)(fat_[c] & 0xFFFF);
+			put_le16(fat_raw.data() + c * 2, v);
+		}
+	} else {
+		for (size_t c = 0; c < fat_.size() && (c * 4 + 4) <= fat_bytes; c++) {
+			put_le32(fat_raw.data() + c * 4, fat_[c]);
+		}
 	}
 	uint64_t fat1_off = part_off + (uint64_t)reserved_sectors_ * 512ULL;
 	uint64_t fat2_off = fat1_off + (uint64_t)fat_sectors_ * 512ULL;
@@ -972,4 +1131,592 @@ bool Fat32VhdWriter::finalize(fat32_progress_fn progress_cb, void *progress_opaq
 	fp_ = NULL;
 	finalized_ = true;
 	return true;
+}
+
+// =============================================================================
+// On-the-fly FAT12 Floppy Image Builder (for `mount a <dir> -t floppy`)
+// =============================================================================
+
+static void fat12_set(uint8_t *fat, uint16_t clus, uint16_t val)
+{
+	uint32_t off = (uint32_t)clus + ((uint32_t)clus >> 1);
+	if (clus & 1) {
+		fat[off]     = (uint8_t)((fat[off] & 0x0F) | ((val & 0x0F) << 4));
+		fat[off + 1] = (uint8_t)((val >> 4) & 0xFF);
+	} else {
+		fat[off]     = (uint8_t)(val & 0xFF);
+		fat[off + 1] = (uint8_t)((fat[off + 1] & 0xF0) | ((val >> 8) & 0x0F));
+	}
+}
+
+static void make_simple_83(const std::string &name, char out[11])
+{
+	memset(out, ' ', 11);
+	size_t dot = name.rfind('.');
+	std::string base = (dot == std::string::npos) ? name : name.substr(0, dot);
+	std::string ext  = (dot == std::string::npos) ? ""   : name.substr(dot + 1);
+	int bi = 0;
+	for (size_t i = 0; i < base.size() && bi < 8; i++) {
+		unsigned char c = (unsigned char)toupper((unsigned char)base[i]);
+		if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '~' || c == '!')
+			out[bi++] = (char)c;
+	}
+	if (bi == 0) out[0] = '_';
+	int ei = 0;
+	for (size_t i = 0; i < ext.size() && ei < 3; i++) {
+		unsigned char c = (unsigned char)toupper((unsigned char)ext[i]);
+		if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '~')
+			out[8 + ei++] = (char)c;
+	}
+}
+
+struct HostTreeItem {
+	std::string host_path;
+	std::string name;
+	bool is_dir;
+	uint32_t size;
+	std::vector<HostTreeItem> children;
+};
+
+static bool scan_host_tree(const std::string &dir_path, HostTreeItem &node, uint64_t &total_bytes)
+{
+#ifndef _WIN32
+	DIR *d = opendir(dir_path.c_str());
+	if (!d) return false;
+	std::vector<std::string> names;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+		names.push_back(de->d_name);
+	}
+	closedir(d);
+	std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) {
+		for (size_t i = 0; i < a.size() && i < b.size(); i++) {
+			int ca = toupper((unsigned char)a[i]);
+			int cb = toupper((unsigned char)b[i]);
+			if (ca != cb) return ca < cb;
+		}
+		return a.size() < b.size();
+	});
+	for (size_t i = 0; i < names.size(); i++) {
+		std::string full = dir_path + "/" + names[i];
+		struct stat st;
+		if (stat(full.c_str(), &st) != 0) continue;
+		HostTreeItem child;
+		child.host_path = full;
+		child.name = names[i];
+		child.is_dir = S_ISDIR(st.st_mode);
+		child.size = child.is_dir ? 0 : (uint32_t)st.st_size;
+		if (child.is_dir) {
+			scan_host_tree(full, child, total_bytes);
+		} else {
+			total_bytes += child.size;
+		}
+		node.children.push_back(child);
+	}
+	return true;
+#else
+	(void)dir_path; (void)node; (void)total_bytes;
+	return false;
+#endif
+}
+
+bool build_fat12_floppy_from_dir(const char *src_dir,
+                                 const char *out_img_path,
+                                 const char *volume_label,
+                                 std::string *err_out)
+{
+	HostTreeItem root;
+	root.host_path = src_dir;
+	root.is_dir = true;
+	root.size = 0;
+	uint64_t total_bytes = 0;
+	if (!scan_host_tree(src_dir, root, total_bytes)) {
+		if (err_out) *err_out = std::string("Cannot scan floppy dir: ") + src_dir;
+		return false;
+	}
+
+	// Standard 1.44 MB (2880 sectors) or 2.88 MB (5760 sectors) floppy geometry
+	bool use_288 = (total_bytes > 1380000ULL);
+	uint32_t tot_sec   = use_288 ? 5760 : 2880;
+	uint32_t spc       = use_288 ? 2 : 1;
+	uint32_t fat_secs  = 9;
+	uint32_t root_ents = use_288 ? 240 : 224;
+	uint32_t spt       = use_288 ? 36 : 18;
+	uint32_t root_secs = (root_ents * 32 + 511) / 512;
+	uint32_t data_lba  = 1 + 2 * fat_secs + root_secs;
+	uint32_t max_clus  = (tot_sec - data_lba) / spc;
+	uint32_t clus_sz   = spc * 512;
+
+	std::vector<uint8_t> img((size_t)tot_sec * 512, 0);
+
+	// Boot sector BPB
+	uint8_t *bs = img.data();
+	bs[0] = 0xEB; bs[1] = 0x3C; bs[2] = 0x90;
+	memcpy(bs + 3, "MSDOS5.0", 8);
+	put_le16(bs + 11, 512);
+	bs[13] = (uint8_t)spc;
+	put_le16(bs + 14, 1);
+	bs[16] = 2;
+	put_le16(bs + 17, (uint16_t)root_ents);
+	put_le16(bs + 19, (uint16_t)tot_sec);
+	bs[21] = 0xF0;
+	put_le16(bs + 22, (uint16_t)fat_secs);
+	put_le16(bs + 24, (uint16_t)spt);
+	put_le16(bs + 26, 2);
+	put_le32(bs + 28, 0);
+	put_le32(bs + 32, 0);
+	bs[36] = 0x00;
+	bs[38] = 0x29;
+	put_le32(bs + 39, 0x45584F12);
+	char lbl[11];
+	memset(lbl, ' ', 11);
+	if (volume_label) {
+		for (int i = 0; i < 11 && volume_label[i]; i++)
+			lbl[i] = (char)toupper((unsigned char)volume_label[i]);
+	}
+	memcpy(bs + 43, lbl, 11);
+	memcpy(bs + 54, "FAT12   ", 8);
+	bs[510] = 0x55; bs[511] = 0xAA;
+
+	std::vector<uint8_t> fat(fat_secs * 512, 0);
+	fat[0] = 0xF0; fat[1] = 0xFF; fat[2] = 0xFF;
+	uint16_t next_clus = 2;
+
+	auto alloc_c = [&]() -> uint16_t {
+		if (next_clus >= max_clus + 2) return 0;
+		uint16_t c = next_clus++;
+		fat12_set(fat.data(), c, 0xFFF);
+		return c;
+	};
+
+	auto write_dir_rec = [&](std::vector<uint8_t> &entries, const char name83[11],
+	                         uint8_t attr, uint16_t clus, uint32_t sz) {
+		uint8_t e[32];
+		memset(e, 0, 32);
+		memcpy(e, name83, 11);
+		e[11] = attr;
+		put_le16(e + 22, 0x0000);
+		put_le16(e + 24, 0x5D92);
+		put_le16(e + 26, clus);
+		put_le32(e + 28, sz);
+		entries.insert(entries.end(), e, e + 32);
+	};
+
+	struct Builder {
+		static bool populate(const HostTreeItem &dir, uint16_t my_clus, uint16_t parent_clus,
+		                     std::vector<uint8_t> &img, std::vector<uint8_t> &fat,
+		                     uint32_t data_lba, uint32_t clus_sz, uint32_t max_clus,
+		                     uint16_t &next_clus, std::vector<uint8_t> *root_out,
+		                     const char *vol_lbl, std::string *err_out)
+		{
+			auto alloc = [&]() -> uint16_t {
+				if (next_clus >= max_clus + 2) return 0;
+				uint16_t c = next_clus++;
+				fat12_set(fat.data(), c, 0xFFF);
+				return c;
+			};
+			auto push_ent = [](std::vector<uint8_t> &dst, const char n83[11], uint8_t attr, uint16_t c, uint32_t sz) {
+				uint8_t e[32];
+				memset(e, 0, 32);
+				memcpy(e, n83, 11);
+				e[11] = attr;
+				put_le16(e + 24, 0x5D92);
+				put_le16(e + 26, c);
+				put_le32(e + 28, sz);
+				dst.insert(dst.end(), e, e + 32);
+			};
+
+			std::vector<uint8_t> entries;
+			if (root_out) {
+				push_ent(entries, vol_lbl, FAT_ATTR_VOLID, 0, 0);
+			} else {
+				push_ent(entries, ".          ", FAT_ATTR_DIR, my_clus, 0);
+				push_ent(entries, "..         ", FAT_ATTR_DIR, parent_clus, 0);
+			}
+
+			for (size_t i = 0; i < dir.children.size(); i++) {
+				const HostTreeItem &ch = dir.children[i];
+				char n83[11];
+				make_simple_83(ch.name, n83);
+				if (ch.is_dir) {
+					uint16_t dc = alloc();
+					if (!dc) { if (err_out) *err_out = "Floppy full (dir)"; return false; }
+					push_ent(entries, n83, FAT_ATTR_DIR, dc, 0);
+					if (!populate(ch, dc, root_out ? 0 : my_clus, img, fat,
+					              data_lba, clus_sz, max_clus, next_clus, NULL, vol_lbl, err_out))
+						return false;
+				} else {
+					FILE *f = fopen(ch.host_path.c_str(), "rb");
+					if (!f) continue;
+					std::vector<uint8_t> fbuf(ch.size);
+					if (ch.size > 0) (void)fread(fbuf.data(), 1, ch.size, f);
+					fclose(f);
+
+					uint16_t first_c = 0, prev_c = 0;
+					size_t off = 0;
+					while (off < fbuf.size()) {
+						uint16_t c = alloc();
+						if (!c) { if (err_out) *err_out = "Floppy full (file)"; return false; }
+						if (!first_c) first_c = c;
+						if (prev_c) fat12_set(fat.data(), prev_c, c);
+						prev_c = c;
+						size_t take = std::min((size_t)clus_sz, fbuf.size() - off);
+						uint32_t img_off = (data_lba + (uint32_t)(c - 2) * (clus_sz / 512)) * 512;
+						memcpy(img.data() + img_off, fbuf.data() + off, take);
+						off += take;
+					}
+					push_ent(entries, n83, FAT_ATTR_ARCHIVE, first_c, (uint32_t)fbuf.size());
+				}
+			}
+
+			if (root_out) {
+				*root_out = entries;
+				return true;
+			}
+			// Write subdir clusters starting at my_clus
+			size_t off = 0;
+			uint16_t cur_c = my_clus;
+			while (off < entries.size() || off == 0) {
+				uint32_t img_off = (data_lba + (uint32_t)(cur_c - 2) * (clus_sz / 512)) * 512;
+				size_t take = std::min((size_t)clus_sz, entries.size() - off);
+				if (take > 0) memcpy(img.data() + img_off, entries.data() + off, take);
+				off += take;
+				if (off < entries.size()) {
+					uint16_t nc = alloc();
+					if (!nc) { if (err_out) *err_out = "Floppy full (subdir ext)"; return false; }
+					fat12_set(fat.data(), cur_c, nc);
+					cur_c = nc;
+				} else {
+					break;
+				}
+			}
+			return true;
+		}
+	};
+
+	(void)alloc_c;
+	(void)write_dir_rec;
+	std::vector<uint8_t> root_entries;
+	if (!Builder::populate(root, 0, 0, img, fat, data_lba, clus_sz, max_clus, next_clus,
+	                       &root_entries, lbl, err_out))
+		return false;
+
+	if (root_entries.size() > root_secs * 512) {
+		if (err_out) *err_out = "Floppy root directory full";
+		return false;
+	}
+	memcpy(img.data() + 1 * 512, fat.data(), fat.size());
+	memcpy(img.data() + (1 + fat_secs) * 512, fat.data(), fat.size());
+	memcpy(img.data() + (1 + 2 * fat_secs) * 512, root_entries.data(), root_entries.size());
+
+	FILE *out = fopen(out_img_path, "wb");
+	if (!out) {
+		if (err_out) *err_out = std::string("Cannot write floppy image: ") + out_img_path;
+		return false;
+	}
+	bool ok = (fwrite(img.data(), 1, img.size(), out) == img.size());
+	fclose(out);
+	return ok;
+}
+
+// =============================================================================
+// On-the-fly ISO9660 CD-ROM Image Builder (for `mount d <dir> -t cdrom -label`)
+// =============================================================================
+
+static inline void put_both16(uint8_t *p, uint16_t v)
+{
+	put_le16(p, v);
+	put_be16(p + 2, v);
+}
+
+static inline void put_both32(uint8_t *p, uint32_t v)
+{
+	put_le32(p, v);
+	put_be32(p + 4, v);
+}
+
+static std::string iso_clean_name(const std::string &name, bool is_dir)
+{
+	std::string out;
+	for (size_t i = 0; i < name.size(); i++) {
+		unsigned char c = (unsigned char)toupper((unsigned char)name[i]);
+		if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')
+			out.push_back((char)c);
+		else
+			out.push_back('_');
+	}
+	if (out.empty()) out = "_";
+	if (!is_dir) {
+		if (out.find('.') == std::string::npos) out += ".";
+		out += ";1";
+	}
+	return out;
+}
+
+static void iso_append_dir_rec(std::vector<uint8_t> &buf,
+                               const std::string &ident,
+                               uint32_t lba,
+                               uint32_t size,
+                               bool is_dir)
+{
+	uint8_t ilen = (uint8_t)ident.size();
+	uint8_t rlen = (uint8_t)(33 + ilen + ((ilen & 1) ? 0 : 1));
+	// ISO9660 rule: a directory record must never straddle a 2048-byte sector boundary!
+	size_t off_in_sec = buf.size() & 2047;
+	if (off_in_sec + rlen > 2048) {
+		buf.resize(buf.size() + (2048 - off_in_sec), 0);
+	}
+	size_t pos = buf.size();
+	buf.resize(pos + rlen, 0);
+	uint8_t *r = buf.data() + pos;
+	r[0] = rlen;
+	r[1] = 0; // ext attr len
+	put_both32(r + 2, lba);
+	put_both32(r + 10, size);
+	// Recording date/time: 1996-01-01 00:00:00 UTC
+	r[18] = 96; r[19] = 1; r[20] = 1; r[21] = 0; r[22] = 0; r[23] = 0; r[24] = 0;
+	r[25] = is_dir ? 0x02 : 0x00;
+	r[26] = 0; r[27] = 0;
+	put_both16(r + 28, 1); // volume sequence number
+	r[32] = ilen;
+	memcpy(r + 33, ident.data(), ilen);
+}
+
+bool build_iso9660_from_dir(const char *src_dir,
+                            const char *out_iso_path,
+                            const char *volume_label,
+                            std::string *err_out)
+{
+	HostTreeItem root;
+	root.host_path = src_dir;
+	root.name = "";
+	root.is_dir = true;
+	root.size = 0;
+	uint64_t total_bytes = 0;
+	if (!scan_host_tree(src_dir, root, total_bytes)) {
+		if (err_out) *err_out = std::string("Cannot scan CD dir: ") + src_dir;
+		return false;
+	}
+
+	struct IsoDir {
+		const HostTreeItem *src;
+		int parent_idx; // 1-based in ISO path table
+		std::string iso_name;
+		uint32_t lba;
+		uint32_t size;
+		std::vector<int> child_dirs;  // indices into all_dirs
+		std::vector<int> child_files; // indices into all_files
+	};
+	struct IsoFile {
+		std::string host_path;
+		std::string iso_name;
+		uint32_t lba;
+		uint32_t size;
+	};
+
+	std::vector<IsoDir> all_dirs;
+	std::vector<IsoFile> all_files;
+
+	// BFS flatten so Path Table order is strictly ISO9660 compliant
+	IsoDir r0;
+	r0.src = &root;
+	r0.parent_idx = 1;
+	r0.iso_name = std::string(1, '\0');
+	r0.lba = 0; r0.size = 0;
+	all_dirs.push_back(r0);
+
+	for (size_t di = 0; di < all_dirs.size(); di++) {
+		const HostTreeItem *src = all_dirs[di].src;
+		for (size_t ci = 0; ci < src->children.size(); ci++) {
+			const HostTreeItem &ch = src->children[ci];
+			if (ch.is_dir) {
+				IsoDir nd;
+				nd.src = &ch;
+				nd.parent_idx = (int)(di + 1);
+				nd.iso_name = iso_clean_name(ch.name, true);
+				nd.lba = 0; nd.size = 0;
+				int idx = (int)all_dirs.size();
+				all_dirs.push_back(nd);
+				all_dirs[di].child_dirs.push_back(idx);
+			} else {
+				IsoFile nf;
+				nf.host_path = ch.host_path;
+				nf.iso_name = iso_clean_name(ch.name, false);
+				nf.lba = 0;
+				nf.size = ch.size;
+				int idx = (int)all_files.size();
+				all_files.push_back(nf);
+				all_dirs[di].child_files.push_back(idx);
+			}
+		}
+	}
+
+	// Build placeholder path tables to compute their exact byte/sector sizes
+	auto build_path_table = [&](bool big_endian) -> std::vector<uint8_t> {
+		std::vector<uint8_t> pt;
+		for (size_t i = 0; i < all_dirs.size(); i++) {
+			const IsoDir &d = all_dirs[i];
+			uint8_t ilen = (uint8_t)d.iso_name.size();
+			size_t pos = pt.size();
+			pt.resize(pos + 8 + ilen + (ilen & 1), 0);
+			pt[pos + 0] = ilen;
+			pt[pos + 1] = 0;
+			if (big_endian) {
+				put_be32(pt.data() + pos + 2, d.lba);
+				put_be16(pt.data() + pos + 6, (uint16_t)d.parent_idx);
+			} else {
+				put_le32(pt.data() + pos + 2, d.lba);
+				put_le16(pt.data() + pos + 6, (uint16_t)d.parent_idx);
+			}
+			memcpy(pt.data() + pos + 8, d.iso_name.data(), ilen);
+		}
+		return pt;
+	};
+
+	std::vector<uint8_t> pt_tmp = build_path_table(false);
+	uint32_t pt_bytes = (uint32_t)pt_tmp.size();
+	uint32_t pt_secs  = (pt_bytes + 2047) / 2048;
+	if (pt_secs == 0) pt_secs = 1;
+
+	uint32_t l_pt_lba = 18;
+	uint32_t m_pt_lba = l_pt_lba + pt_secs;
+	uint32_t cur_lba  = m_pt_lba + pt_secs;
+
+	// Pass 1: measure directory extent sizes (sector count) and assign directory LBAs
+	for (size_t di = 0; di < all_dirs.size(); di++) {
+		std::vector<uint8_t> tmp;
+		iso_append_dir_rec(tmp, std::string(1, '\0'), 0, 2048, true);
+		iso_append_dir_rec(tmp, std::string(1, '\1'), 0, 2048, true);
+		for (int cdi : all_dirs[di].child_dirs)
+			iso_append_dir_rec(tmp, all_dirs[cdi].iso_name, 0, 2048, true);
+		for (int cfi : all_dirs[di].child_files)
+			iso_append_dir_rec(tmp, all_files[cfi].iso_name, 0, all_files[cfi].size, false);
+		uint32_t secs = (uint32_t)((tmp.size() + 2047) / 2048);
+		if (secs == 0) secs = 1;
+		all_dirs[di].lba = cur_lba;
+		all_dirs[di].size = secs * 2048;
+		cur_lba += secs;
+	}
+
+	// Pass 2: assign file LBAs
+	for (size_t fi = 0; fi < all_files.size(); fi++) {
+		all_files[fi].lba = cur_lba;
+		uint32_t secs = (all_files[fi].size + 2047) / 2048;
+		if (secs == 0 && all_files[fi].size > 0) secs = 1;
+		cur_lba += secs;
+	}
+	uint32_t total_lbas = cur_lba;
+
+	// Build final Path Tables with real directory LBAs
+	std::vector<uint8_t> l_pt = build_path_table(false);
+	l_pt.resize(pt_secs * 2048, 0);
+	std::vector<uint8_t> m_pt = build_path_table(true);
+	m_pt.resize(pt_secs * 2048, 0);
+
+	FILE *out = fopen(out_iso_path, "wb");
+	if (!out) {
+		if (err_out) *err_out = std::string("Cannot write ISO: ") + out_iso_path;
+		return false;
+	}
+
+	// LBA 0..15: 16 zero system sectors
+	uint8_t zsec[2048];
+	memset(zsec, 0, sizeof(zsec));
+	for (int i = 0; i < 16; i++) fwrite(zsec, 1, 2048, out);
+
+	// LBA 16: Primary Volume Descriptor
+	uint8_t pvd[2048];
+	memset(pvd, 0, sizeof(pvd));
+	pvd[0] = 1;
+	memcpy(pvd + 1, "CD001", 5);
+	pvd[6] = 1;
+	memset(pvd + 8, ' ', 32);
+	memcpy(pvd + 8, "MISTER EXODOS", 13);
+	memset(pvd + 40, ' ', 32);
+	if (volume_label && volume_label[0]) {
+		for (int i = 0; i < 32 && volume_label[i]; i++)
+			pvd[40 + i] = (uint8_t)toupper((unsigned char)volume_label[i]);
+	} else {
+		memcpy(pvd + 40, "EXOCD", 5);
+	}
+	put_both32(pvd + 80, total_lbas);
+	put_both16(pvd + 120, 1);    // volume set size
+	put_both16(pvd + 124, 1);    // volume sequence number
+	put_both16(pvd + 128, 2048); // logical block size
+	put_both32(pvd + 132, pt_bytes);
+	put_le32(pvd + 140, l_pt_lba);
+	put_be32(pvd + 148, m_pt_lba);
+
+	// Root directory record at PVD+156 (34 bytes)
+	std::vector<uint8_t> root_rec;
+	iso_append_dir_rec(root_rec, std::string(1, '\0'), all_dirs[0].lba, all_dirs[0].size, true);
+	memcpy(pvd + 156, root_rec.data(), 34);
+
+	memset(pvd + 190, ' ', 128 * 4);
+	memcpy(pvd + 813, "1996010100000000", 16);
+	memcpy(pvd + 830, "1996010100000000", 16);
+	memcpy(pvd + 847, "0000000000000000", 16);
+	memcpy(pvd + 864, "0000000000000000", 16);
+	pvd[881] = 1;
+	fwrite(pvd, 1, 2048, out);
+
+	// LBA 17: Volume Descriptor Set Terminator
+	uint8_t term[2048];
+	memset(term, 0, sizeof(term));
+	term[0] = 0xFF;
+	memcpy(term + 1, "CD001", 5);
+	term[6] = 1;
+	fwrite(term, 1, 2048, out);
+
+	// LBA 18..: Path tables
+	fwrite(l_pt.data(), 1, l_pt.size(), out);
+	fwrite(m_pt.data(), 1, m_pt.size(), out);
+
+	// Directory extents
+	for (size_t di = 0; di < all_dirs.size(); di++) {
+		const IsoDir &d = all_dirs[di];
+		const IsoDir &pd = all_dirs[d.parent_idx - 1];
+		std::vector<uint8_t> dbuf;
+		iso_append_dir_rec(dbuf, std::string(1, '\0'), d.lba, d.size, true);
+		iso_append_dir_rec(dbuf, std::string(1, '\1'), pd.lba, pd.size, true);
+		for (int cdi : d.child_dirs)
+			iso_append_dir_rec(dbuf, all_dirs[cdi].iso_name, all_dirs[cdi].lba, all_dirs[cdi].size, true);
+		for (int cfi : d.child_files)
+			iso_append_dir_rec(dbuf, all_files[cfi].iso_name, all_files[cfi].lba, all_files[cfi].size, false);
+		dbuf.resize(d.size, 0);
+		fwrite(dbuf.data(), 1, dbuf.size(), out);
+	}
+
+	// File extents (streamed in 64 KB chunks)
+	std::vector<uint8_t> io_buf(65536);
+	for (size_t fi = 0; fi < all_files.size(); fi++) {
+		uint32_t rem = all_files[fi].size;
+		if (rem == 0) continue;
+		FILE *in = fopen(all_files[fi].host_path.c_str(), "rb");
+		uint32_t written = 0;
+		if (in) {
+			while (rem > 0) {
+				size_t take = (rem > io_buf.size()) ? io_buf.size() : rem;
+				size_t got = fread(io_buf.data(), 1, take, in);
+				if (got == 0) break;
+				fwrite(io_buf.data(), 1, got, out);
+				written += (uint32_t)got;
+				rem -= (uint32_t)got;
+			}
+			fclose(in);
+		}
+		// Pad remainder + align to 2048 bytes
+		uint32_t target = ((all_files[fi].size + 2047) / 2048) * 2048;
+		while (written < target) {
+			size_t pad = std::min((size_t)(target - written), sizeof(zsec));
+			fwrite(zsec, 1, pad, out);
+			written += (uint32_t)pad;
+		}
+	}
+
+	fflush(out);
+	bool ok = !ferror(out);
+	fclose(out);
+	return ok;
 }

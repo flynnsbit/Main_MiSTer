@@ -4087,6 +4087,17 @@ void user_io_kbd(uint16_t key, int press)
 
 	if(is_menu()) spi_uio_cmd(UIO_KEYBOARD); //ping the Menu core to wakeup
 
+	// DOSBox-compatible Ctrl+F4 multi-disc swap (CD queue, or floppy queue w/ Shift or if no multi-CD)
+	if (is_x86() && !osd_is_visible && key == KEY_F4 && (get_key_mod() & (LCTRL | RCTRL)))
+	{
+		if (press == 1)
+		{
+			if (get_key_mod() & (LSHIFT | RSHIFT)) x86_exo_next_floppy();
+			else if (!x86_exo_next_cd()) x86_exo_next_floppy();
+		}
+		return;
+	}
+
 	// Win+PrnScr or Alt/Win+ScrLk - screen shot
 	bool key_WinPrnScr = (key == KEY_SYSRQ && (get_key_mod() & (RGUI | LGUI)));
 	// Excluding scroll lock for PS/2 so Win+ScrLk can be used to change the emu mode.
