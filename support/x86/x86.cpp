@@ -389,13 +389,17 @@ int x86_load_exowin_zip(const char *filename)
 	if (kind == EXO_KIND_DOS)
 	{
 		char full_base[1024] = {};
+		char home_dos_base[1024] = {};
+		char home_win_base[1024] = {};
+		snprintf(home_dos_base, sizeof(home_dos_base), "%s", user_io_make_filepath(HomeDir(), "exodos_base.zip"));
+		snprintf(home_win_base, sizeof(home_win_base), "%s", user_io_make_filepath(HomeDir(), "exowin3x_base.zip"));
 		const char *base_candidates[6] = {
 			cfg.exodos_base_zip[0] ? cfg.exodos_base_zip : NULL,
-			user_io_make_filepath(HomeDir(), "exodos_base.zip"),
+			home_dos_base,
 			"games/eXoDOS/exodos_base.zip",
 			"games/Z486/exodos_base.zip",
 			"games/AO486/exodos_base.zip",
-			user_io_make_filepath(HomeDir(), "exowin3x_base.zip"),
+			home_win_base,
 		};
 		for (int i = 0; i < 6; i++)
 		{
