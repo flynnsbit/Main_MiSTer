@@ -19,7 +19,9 @@
 #include <string>
 #include <vector>
 
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #include "miniz.h"
+#include "exo_fast_io.h"
 
 // -----------------------------------------------------------------------------
 // String & filesystem helpers
@@ -646,7 +648,9 @@ static bool d_load_cache_state(const std::string &state_file, uint64_t zip_size,
 	int cds = atoi(kv["cd_count"].c_str());
 	for (int i = 0; i < cds && i < EXODOS_MAX_DISCS; i++) {
 		char k[16]; snprintf(k, sizeof(k), "cd_%d", i);
-		if (!d_file_exists(kv[k])) return false;
+		if (kv[k].empty()) return false;
+		// Only Disc 1 (cd_0) is required on disk; Disc 2+ may be lazily extracted on demand!
+		if (i == 0 && !d_file_exists(kv[k])) return false;
 		snprintf(out->cd_paths[i], sizeof(out->cd_paths[i]), "%s", kv[k].c_str());
 		out->cd_count++;
 	}
@@ -755,31 +759,8 @@ static void d_enforce_lru(const std::string &cache_root, const std::string &keep
 }
 
 // -----------------------------------------------------------------------------
-// miniz streaming callbacks
+// miniz streaming callbacks (VHD stream & finalize)
 // -----------------------------------------------------------------------------
-
-struct DFileStreamCtx {
-	FILE *fp;
-	uint64_t *done_bytes;
-	uint64_t total_bytes;
-	exodos_progress_fn cb;
-	const char *label;
-	uint64_t last_rep;
-};
-
-static size_t d_file_write_cb(void *opaque, mz_uint64, const void *buf, size_t n)
-{
-	DFileStreamCtx *ctx = (DFileStreamCtx *)opaque;
-	size_t w = fwrite(buf, 1, n, ctx->fp);
-	*ctx->done_bytes += w;
-	if (ctx->cb && ctx->total_bytes > 0 && (*ctx->done_bytes - ctx->last_rep) >= (512 * 1024)) {
-		ctx->last_rep = *ctx->done_bytes;
-		int pct = (int)((*ctx->done_bytes * 100ULL) / ctx->total_bytes);
-		if (pct > 99) pct = 99;
-		ctx->cb("Preparing eXoDOS", ctx->label, pct, 100);
-	}
-	return w;
-}
 
 struct DVhdStreamCtx {
 	Fat32VhdWriter *vhd;
@@ -886,12 +867,14 @@ bool exodos_prepare_zip(const char *zip_path,
 	for (size_t i = 0; i < plan.boot_floppy_refs.size(); i++) fdd_ref_set.insert(d_lower(plan.boot_floppy_refs[i]));
 	std::string boot_hdd_low = d_lower(plan.boot_hdd_img);
 
-	// Pre-scan .cue files inside zip to identify referenced .bin/.img tracks
+	// Pre-scan .cue files inside zip to identify referenced .bin/.img tracks (overall & per-cue)
+	std::map<std::string, std::set<std::string>> cue_to_bins;
 	for (mz_uint i = 0; i < num_files; i++) {
 		mz_zip_archive_file_stat st;
 		if (!mz_zip_reader_file_stat(&game_zip, i, &st)) continue;
 		if (mz_zip_reader_is_file_a_directory(&game_zip, i)) continue;
 		if (d_ends_with_ci(st.m_filename, ".cue")) {
+			std::string cue_low = d_lower(d_basename(st.m_filename));
 			std::vector<uint8_t> cdata;
 			if (d_extract_entry_vec(&game_zip, i, cdata)) {
 				std::stringstream ss(std::string((const char *)cdata.data(), cdata.size()));
@@ -899,10 +882,20 @@ bool exodos_prepare_zip(const char *zip_path,
 				while (std::getline(ss, ln)) {
 					std::string tr = d_trim(ln);
 					if (d_starts_with_ci(tr, "FILE ")) {
+						std::string ref;
 						size_t q1 = tr.find('"');
 						size_t q2 = (q1 != std::string::npos) ? tr.find('"', q1 + 1) : std::string::npos;
 						if (q1 != std::string::npos && q2 != std::string::npos) {
-							cue_bins.insert(d_lower(d_basename(tr.substr(q1 + 1, q2 - q1 - 1))));
+							ref = tr.substr(q1 + 1, q2 - q1 - 1);
+						} else {
+							std::string rest = d_trim(tr.substr(5));
+							size_t sp = rest.find_first_of(" \t");
+							ref = (sp != std::string::npos) ? rest.substr(0, sp) : rest;
+						}
+						if (!ref.empty()) {
+							std::string b_low = d_lower(d_basename(ref));
+							cue_bins.insert(b_low);
+							cue_to_bins[cue_low].insert(b_low);
 						}
 					}
 				}
@@ -1017,13 +1010,76 @@ bool exodos_prepare_zip(const char *zip_path,
 		if (kind == 0) total_c_bytes += st.m_uncomp_size;
 	}
 
+	// Pre-determine ordered disc list so multi-CD games lazily defer Disc 2+ extraction!
+	std::set<std::string> eager_cd_low;
+	bool lazy_multi_cd = false;
+	{
+		std::map<std::string, std::string> pre_cd_low;
+		std::vector<std::string> pre_cues, pre_isos;
+		for (size_t i = 0; i < entries.size(); i++) {
+			if (entries[i].kind != 1) continue;
+			std::string bl = d_lower(entries[i].base_name);
+			pre_cd_low[bl] = bl;
+			if (d_ends_with_ci(bl, ".cue")) pre_cues.push_back(bl);
+			else if (d_ends_with_ci(bl, ".iso") || d_ends_with_ci(bl, ".gog") || d_ends_with_ci(bl, ".chd")) pre_isos.push_back(bl);
+		}
+		std::vector<std::string> pre_order;
+		std::set<std::string> pre_used;
+		for (size_t i = 0; i < plan.cd_refs.size(); i++) {
+			std::string rl = d_lower(plan.cd_refs[i]);
+			if (pre_cd_low.count(rl) && !pre_used.count(rl)) { pre_order.push_back(rl); pre_used.insert(rl); }
+		}
+		std::sort(pre_cues.begin(), pre_cues.end());
+		std::sort(pre_isos.begin(), pre_isos.end());
+		for (size_t i = 0; i < pre_cues.size(); i++)
+			if (!pre_used.count(pre_cues[i])) { pre_order.push_back(pre_cues[i]); pre_used.insert(pre_cues[i]); }
+		for (size_t i = 0; i < pre_isos.size(); i++)
+			if (!pre_used.count(pre_isos[i])) { pre_order.push_back(pre_isos[i]); pre_used.insert(pre_isos[i]); }
+
+		if (pre_order.size() > 1) {
+			std::string disc1 = pre_order[0];
+			bool disc1_tracks_ok = true;
+			eager_cd_low.insert(disc1);
+			auto ctb = cue_to_bins.find(disc1);
+			if (ctb != cue_to_bins.end() && !ctb->second.empty()) {
+				bool matched_any = false;
+				for (auto it = ctb->second.begin(); it != ctb->second.end(); ++it) {
+					eager_cd_low.insert(*it);
+					if (pre_cd_low.count(*it)) matched_any = true;
+				}
+				if (!matched_any) disc1_tracks_ok = false;
+			} else if (d_ends_with_ci(disc1, ".cue")) {
+				disc1_tracks_ok = false;
+			}
+			if (d_ends_with_ci(disc1, ".ccd") && disc1.size() > 4) {
+				std::string stem = disc1.substr(0, disc1.size() - 4);
+				eager_cd_low.insert(stem + ".img");
+				eager_cd_low.insert(stem + ".bin");
+				eager_cd_low.insert(stem + ".sub");
+			}
+			if (disc1_tracks_ok) {
+				lazy_multi_cd = true;
+				// Always extract tiny text metadata files (.cue/.ccd) for all discs; defer .sub (20-30MB) & disc 2+ tracks
+				for (size_t i = 0; i < entries.size(); i++) {
+					if (entries[i].kind != 1) continue;
+					std::string bl = d_lower(entries[i].base_name);
+					if (d_ends_with_ci(bl, ".cue") || d_ends_with_ci(bl, ".ccd")) {
+						eager_cd_low.insert(bl);
+					} else if (!eager_cd_low.count(bl)) {
+						if (total_work_bytes >= entries[i].size) total_work_bytes -= entries[i].size;
+					}
+				}
+			}
+		}
+	}
+
 	uint64_t done_bytes = 0;
 	if (progress_cb) {
 		progress_cb(NULL, NULL, 0, 0);
 		progress_cb("Preparing eXoDOS", short_name.c_str(), 1, 100);
 	}
 
-	// 5. Extract CD images (kind 1), Floppy images (kind 3), and mount_a / mount_d subdirs (kind 4/5)
+	// 5. Extract CD images (kind 1, Disc 1 eager / Disc 2+ lazy), Floppy images (kind 3), and mount_a / mount_d subdirs (kind 4/5)
 	std::map<std::string, std::string> cd_by_low, fdd_by_low;
 	std::vector<std::string> ext_cues, ext_isos, ext_fdds;
 	std::string ma_stage_dir = fdd_dir + "/_mount_a";
@@ -1051,20 +1107,17 @@ bool exodos_prepare_zip(const char *zip_path,
 			has_md_files = true;
 		}
 
-		FILE *fp = fopen(dst.c_str(), "wb");
-		if (!fp) {
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "Cannot write %s", dst.c_str());
-			return false;
-		}
-		DFileStreamCtx fctx = { fp, &done_bytes, total_work_bytes, progress_cb, entries[i].base_name.c_str(), done_bytes };
-		mz_bool ok = mz_zip_reader_extract_to_callback(&game_zip, entries[i].idx, d_file_write_cb, &fctx, 0);
-		fclose(fp);
-		if (!ok) {
-			unlink(dst.c_str());
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "ZIP extract failed: %s", entries[i].zip_rel.c_str());
-			return false;
+		bool defer_extract = (k == 1 && lazy_multi_cd && !eager_cd_low.count(d_lower(entries[i].base_name)));
+		if (!defer_extract) {
+			bool ok = exo_extract_zip_entry_fast(&game_zip, zip_path, entries[i].idx, dst.c_str(),
+			                                     &done_bytes, total_work_bytes, progress_cb,
+			                                     "Preparing eXoDOS", entries[i].base_name.c_str());
+			if (!ok) {
+				unlink(dst.c_str());
+				mz_zip_reader_end(&game_zip);
+				snprintf(out->error, sizeof(out->error), "ZIP extract failed: %s", entries[i].zip_rel.c_str());
+				return false;
+			}
 		}
 
 		if (k == 1) {
@@ -1147,15 +1200,9 @@ bool exodos_prepare_zip(const char *zip_path,
 	// 6A. PC-Booter Floppy mode (no C: VHD needed if no C: files, or build tiny C: too)
 	if (plan.boot_hdd_mode && boot_hdd_idx >= 0) {
 		const Entry &bi = entries[boot_hdd_idx];
-		FILE *fp = fopen(c_vhd_tmp.c_str(), "wb");
-		if (!fp) {
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "Cannot create %s", c_vhd_tmp.c_str());
-			return false;
-		}
-		DFileStreamCtx fctx = { fp, &done_bytes, total_work_bytes, progress_cb, bi.base_name.c_str(), done_bytes };
-		mz_bool ok = mz_zip_reader_extract_to_callback(&game_zip, bi.idx, d_file_write_cb, &fctx, 0);
-		fclose(fp);
+		bool ok = exo_extract_zip_entry_fast(&game_zip, zip_path, bi.idx, c_vhd_tmp.c_str(),
+		                                     &done_bytes, total_work_bytes, progress_cb,
+		                                     "Preparing eXoDOS", bi.base_name.c_str());
 		mz_zip_reader_end(&game_zip);
 		if (!ok || !vhd_append_footer(c_vhd_tmp.c_str())) {
 			unlink(c_vhd_tmp.c_str());
@@ -1476,13 +1523,172 @@ bool exodos_prepare_zip(const char *zip_path,
 }
 
 // -----------------------------------------------------------------------------
+// On-Demand Lazy Disc Extraction (Ctrl+F4 / Z:\IMGMOUNT for eXoDOS & eXoWin3x)
+// -----------------------------------------------------------------------------
+
+static void d_collect_cue_refs(const std::string &cue_path, std::vector<std::string> &refs_out)
+{
+	std::ifstream in(cue_path.c_str());
+	if (!in.is_open()) return;
+	std::string ln;
+	while (std::getline(in, ln)) {
+		std::string tr = d_trim(ln);
+		if (d_starts_with_ci(tr, "FILE ")) {
+			std::string ref;
+			size_t q1 = tr.find('"');
+			size_t q2 = (q1 != std::string::npos) ? tr.find('"', q1 + 1) : std::string::npos;
+			if (q1 != std::string::npos && q2 != std::string::npos) {
+				ref = tr.substr(q1 + 1, q2 - q1 - 1);
+			} else {
+				std::string rest = d_trim(tr.substr(5));
+				size_t sp = rest.find_first_of(" \t");
+				ref = (sp != std::string::npos) ? rest.substr(0, sp) : rest;
+			}
+			std::string b = d_basename(ref);
+			if (!b.empty()) refs_out.push_back(b);
+		}
+	}
+}
+
+bool exodos_ensure_cd_extracted(const char *cd_path,
+                                const char *game_cache_dir,
+                                const char *source_zip_path,
+                                exodos_progress_fn progress_cb,
+                                char *err_buf,
+                                size_t err_buf_sz)
+{
+	if (err_buf && err_buf_sz) err_buf[0] = 0;
+	if (!cd_path || !cd_path[0]) return true;
+
+	std::string target = cd_path;
+	std::string cd_dir = d_dirname(target);
+	if (cd_dir.empty() && game_cache_dir && game_cache_dir[0]) {
+		cd_dir = std::string(game_cache_dir) + "/cd";
+	}
+	std::string base = d_basename(target);
+	bool is_cue = d_ends_with_ci(target, ".cue");
+	bool is_ccd = d_ends_with_ci(target, ".ccd");
+
+	// Check which files are missing (primary disc + any .cue/.ccd track files)
+	std::set<std::string> needed_low;
+	if (!d_file_exists(target)) {
+		needed_low.insert(d_lower(base));
+	}
+	if (is_cue && d_file_exists(target)) {
+		std::vector<std::string> refs;
+		d_collect_cue_refs(target, refs);
+		for (size_t i = 0; i < refs.size(); i++) {
+			std::string hit = d_find_child_ci(cd_dir, refs[i]);
+			if (hit.empty() || !d_file_exists(hit)) needed_low.insert(d_lower(refs[i]));
+		}
+	}
+	if (is_ccd && base.size() > 4) {
+		std::string stem = base.substr(0, base.size() - 4);
+		const char *exts[3] = { ".img", ".bin", ".sub" };
+		for (int e = 0; e < 3; e++) {
+			std::string cand = stem + exts[e];
+			std::string hit = d_find_child_ci(cd_dir, cand);
+			if (hit.empty() || !d_file_exists(hit)) needed_low.insert(d_lower(cand));
+		}
+	}
+
+	// Fast path: everything already extracted on disk!
+	if (needed_low.empty()) return true;
+
+	if (!source_zip_path || !source_zip_path[0] || !d_file_exists(source_zip_path)) {
+		if (err_buf) snprintf(err_buf, err_buf_sz, "Source ZIP unavailable for lazy disc: %s", base.c_str());
+		return false;
+	}
+
+	d_mkdir_p(cd_dir);
+	mz_zip_archive z;
+	memset(&z, 0, sizeof(z));
+	if (!mz_zip_reader_init_file(&z, source_zip_path, 0)) {
+		if (err_buf) snprintf(err_buf, err_buf_sz, "Cannot open source ZIP: %s", source_zip_path);
+		return false;
+	}
+	mz_uint n = mz_zip_reader_get_num_files(&z);
+
+	// If the .cue itself was missing, extract it first so we can discover its track files
+	if (is_cue && needed_low.count(d_lower(base))) {
+		for (mz_uint i = 0; i < n; i++) {
+			mz_zip_archive_file_stat st;
+			if (!mz_zip_reader_file_stat(&z, i, &st) || mz_zip_reader_is_file_a_directory(&z, i)) continue;
+			if (strcasecmp(d_basename(st.m_filename).c_str(), base.c_str()) == 0) {
+				if (exo_extract_zip_entry_fast(&z, source_zip_path, i, target.c_str(), NULL, 0, NULL, NULL, NULL)) {
+					needed_low.erase(d_lower(base));
+					std::vector<std::string> refs;
+					d_collect_cue_refs(target, refs);
+					for (size_t r = 0; r < refs.size(); r++) {
+						std::string hit = d_find_child_ci(cd_dir, refs[r]);
+						if (hit.empty() || !d_file_exists(hit)) needed_low.insert(d_lower(refs[r]));
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	// Find all remaining needed ZIP entries and sum their sizes for accurate progress bar
+	struct LazyJob { mz_uint idx; std::string dst; std::string label; uint64_t size; };
+	std::vector<LazyJob> jobs;
+	uint64_t total_b = 0;
+	for (mz_uint i = 0; i < n && !needed_low.empty(); i++) {
+		mz_zip_archive_file_stat st;
+		if (!mz_zip_reader_file_stat(&z, i, &st) || mz_zip_reader_is_file_a_directory(&z, i)) continue;
+		std::string b = d_basename(st.m_filename);
+		std::string bl = d_lower(b);
+		if (needed_low.count(bl)) {
+			LazyJob j;
+			j.idx = i;
+			j.label = b;
+			j.dst = (bl == d_lower(base)) ? target : (cd_dir + "/" + b);
+			j.size = st.m_uncomp_size;
+			jobs.push_back(j);
+			total_b += st.m_uncomp_size;
+			needed_low.erase(bl);
+		}
+	}
+
+	uint64_t done_b = 0;
+	if (!jobs.empty() && progress_cb) {
+		progress_cb(NULL, NULL, 0, 0);
+		progress_cb("Extracting Disc", base.c_str(), 1, 100);
+	}
+
+	bool ok = true;
+	for (size_t i = 0; i < jobs.size(); i++) {
+		if (!exo_extract_zip_entry_fast(&z, source_zip_path, jobs[i].idx, jobs[i].dst.c_str(),
+		                                &done_b, total_b, progress_cb,
+		                                "Extracting Disc", jobs[i].label.c_str())) {
+			ok = false;
+			if (err_buf) snprintf(err_buf, err_buf_sz, "Failed extracting %s", jobs[i].label.c_str());
+			break;
+		}
+	}
+
+	mz_zip_reader_end(&z);
+	if (!jobs.empty() && progress_cb) progress_cb(NULL, NULL, 0, 0);
+
+	if (ok && is_cue && d_file_exists(target)) {
+		d_normalize_cue(target, cd_dir);
+	}
+	if (ok && !d_file_exists(target)) {
+		if (err_buf) snprintf(err_buf, err_buf_sz, "Disc image not found in ZIP: %s", base.c_str());
+		return false;
+	}
+	return ok;
+}
+
+// -----------------------------------------------------------------------------
 // Live ATA 0xFA "@EXO:" Hypercall Dispatcher (shared between MiSTer & QEMU!)
 // -----------------------------------------------------------------------------
 
 static std::string resolve_media_file(const std::string &req,
                                       const std::string &game_cache_dir,
                                       const char *source_zip_path,
-                                      bool prefer_floppy)
+                                      bool prefer_floppy,
+                                      bool eager_extract = true)
 {
 	std::string base = d_basename(req);
 	if (base.empty()) return "";
@@ -1496,10 +1702,15 @@ static std::string resolve_media_file(const std::string &req,
 	for (int i = 0; i < 3; i++) {
 		std::string dir = order[i][0] ? (game_cache_dir + "/" + order[i]) : game_cache_dir;
 		std::string hit = d_find_child_ci(dir, base);
-		if (!hit.empty() && d_file_exists(hit)) return hit;
+		if (!hit.empty() && d_file_exists(hit)) {
+			if (eager_extract && !prefer_floppy && (d_ends_with_ci(hit, ".cue") || d_ends_with_ci(hit, ".ccd"))) {
+				exodos_ensure_cd_extracted(hit.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+			}
+			return hit;
+		}
 	}
 
-	// 2. On-demand extraction from source_zip_path if not yet unpacked
+	// 2. Locate in source_zip_path (extract immediately if eager_extract, else return lazy target path)
 	if (source_zip_path && source_zip_path[0] && d_file_exists(source_zip_path)) {
 		mz_zip_archive z;
 		memset(&z, 0, sizeof(z));
@@ -1513,11 +1724,19 @@ static std::string resolve_media_file(const std::string &req,
 					std::string dst_dir = game_cache_dir + (prefer_floppy ? "/floppy" : "/cd");
 					d_mkdir_p(dst_dir);
 					std::string dst = dst_dir + "/" + d_basename(st.m_filename);
-					if (mz_zip_reader_extract_to_file(&z, i, dst.c_str(), 0)) {
-						if (d_ends_with_ci(dst, ".cue")) d_normalize_cue(dst, dst_dir);
+					if (!eager_extract) {
 						mz_zip_reader_end(&z);
 						return dst;
 					}
+					bool ok = exo_extract_zip_entry_fast(&z, source_zip_path, i, dst.c_str(), NULL, 0, NULL, NULL, NULL);
+					mz_zip_reader_end(&z);
+					if (ok) {
+						if (!prefer_floppy && (d_ends_with_ci(dst, ".cue") || d_ends_with_ci(dst, ".ccd"))) {
+							exodos_ensure_cd_extracted(dst.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+						}
+						return dst;
+					}
+					return "";
 				}
 			}
 			mz_zip_reader_end(&z);
@@ -1569,7 +1788,7 @@ bool exodos_handle_hypercall(const char *pkt,
 
 		std::vector<std::string> resolved;
 		for (size_t i = 0; i < files.size(); i++) {
-			std::string h = resolve_media_file(files[i], gdir, source_zip_path, is_fdd);
+			std::string h = resolve_media_file(files[i], gdir, source_zip_path, is_fdd, (i == 0));
 			if (!h.empty()) resolved.push_back(h);
 		}
 		if (resolved.empty()) {
@@ -1760,6 +1979,7 @@ int main(int argc, char **argv)
 	const char *base_zip = NULL;
 	const char *cache_dir = NULL;
 	const char *conf_dir = NULL;
+	const char *ensure_cd = NULL;
 	uint32_t cache_gb = 32;
 
 	for (int i = 1; i < argc; i++) {
@@ -1767,7 +1987,18 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--base") && i + 1 < argc) base_zip = argv[++i];
 		else if (!strcmp(argv[i], "--cache") && i + 1 < argc) cache_dir = argv[++i];
 		else if (!strcmp(argv[i], "--conf-dir") && i + 1 < argc) conf_dir = argv[++i];
+		else if (!strcmp(argv[i], "--ensure-cd") && i + 1 < argc) ensure_cd = argv[++i];
 		else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) cache_gb = (uint32_t)atoi(argv[++i]);
+	}
+
+	if (ensure_cd && zip_path) {
+		char err[256] = {};
+		bool ok = exodos_ensure_cd_extracted(ensure_cd, cache_dir ? cache_dir : "", zip_path, d_cli_progress, err, sizeof(err));
+		fprintf(stderr, "\n");
+		printf("{\"ok\":%s,\"error\":", ok ? "true" : "false");
+		d_print_json_str(err);
+		printf("}\n");
+		return ok ? 0 : 1;
 	}
 
 	if (!zip_path || !base_zip || !cache_dir) {

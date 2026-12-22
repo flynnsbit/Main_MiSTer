@@ -19,7 +19,9 @@
 #include <string>
 #include <vector>
 
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #include "miniz.h"
+#include "exo_fast_io.h"
 
 // -----------------------------------------------------------------------------
 // String & filesystem helpers
@@ -679,14 +681,22 @@ static bool load_cache_state(const std::string &state_file,
 		char key[16];
 		snprintf(key, sizeof(key), "cd_%d", i);
 		std::string p = kv[key];
-		if (p.empty() || !file_exists_stat(p)) return false;
+		// Only Disc 1 (cd_0) is required on disk; Disc 2+ may be lazily extracted on demand!
+		if (p.empty() || (i == 0 && !file_exists_stat(p))) return false;
 		snprintf(out->cd_paths[i], sizeof(out->cd_paths[i]), "%s", p.c_str());
 	}
 
 	std::string flp = kv["floppy"];
 	if (!flp.empty() && !file_exists_stat(flp)) return false;
 
+	std::string gdir = kv["game_cache_dir"];
+	if (gdir.empty()) {
+		size_t sl = cvhd.rfind('/');
+		if (sl != std::string::npos) gdir = cvhd.substr(0, sl);
+	}
+
 	snprintf(out->short_name, sizeof(out->short_name), "%s", kv["short_name"].c_str());
+	snprintf(out->game_cache_dir, sizeof(out->game_cache_dir), "%s", gdir.c_str());
 	snprintf(out->c_vhd_path, sizeof(out->c_vhd_path), "%s", cvhd.c_str());
 	out->cd_count = cd_cnt;
 	snprintf(out->floppy_path, sizeof(out->floppy_path), "%s", flp.c_str());
@@ -709,6 +719,7 @@ static void save_cache_state(const std::string &state_file,
 	out << "zip_mtime=" << zip_mtime << "\n";
 	out << "last_used=" << (long long)time(NULL) << "\n";
 	out << "short_name=" << res.short_name << "\n";
+	out << "game_cache_dir=" << res.game_cache_dir << "\n";
 	out << "c_vhd=" << res.c_vhd_path << "\n";
 	out << "cd_count=" << res.cd_count << "\n";
 	for (int i = 0; i < res.cd_count; i++) {
@@ -804,32 +815,6 @@ static size_t vhd_miniz_write_cb(void *pOpaque, mz_uint64 file_ofs, const void *
 		if (max_kb < 1) max_kb = 1;
 		if (cur_kb < 1) cur_kb = 1;
 		ctx->cb("Preparing eXoWin3x", ctx->detail, cur_kb, max_kb);
-	}
-	return n;
-}
-
-struct FileStreamCtx {
-	FILE *fp;
-	uint64_t *done_bytes;
-	uint64_t total_bytes;
-	exowin_progress_fn cb;
-	const char *detail;
-	uint64_t last_cb_bytes;
-};
-
-static size_t file_miniz_write_cb(void *pOpaque, mz_uint64 file_ofs, const void *pBuf, size_t n)
-{
-	(void)file_ofs;
-	FileStreamCtx *ctx = (FileStreamCtx *)pOpaque;
-	if (fwrite(pBuf, 1, n, ctx->fp) != n) return 0;
-	*(ctx->done_bytes) += n;
-	if (ctx->cb && (*(ctx->done_bytes) - ctx->last_cb_bytes >= 1024 * 1024)) {
-		ctx->last_cb_bytes = *(ctx->done_bytes);
-		int cur_kb = (int)(*(ctx->done_bytes) / 1024);
-		int max_kb = (int)((ctx->total_bytes + 1023) / 1024);
-		if (max_kb < 1) max_kb = 1;
-		if (cur_kb < 1) cur_kb = 1;
-		ctx->cb("Extracting CD/Disk", ctx->detail, cur_kb, max_kb);
 	}
 	return n;
 }
@@ -974,13 +959,15 @@ bool exowin_prepare_zip(const char *zip_path,
 	std::vector<ZipEntryInfo> entries;
 	entries.reserve(num_files);
 
-	// Pre-scan .cue files inside zip to discover referenced .img/.bin filenames
+	// Pre-scan .cue files inside zip to discover referenced .img/.bin filenames (overall & per-cue)
 	std::set<std::string> cue_referenced_bins;
+	std::map<std::string, std::set<std::string>> cue_to_bins;
 	for (mz_uint i = 0; i < num_files; i++) {
 		mz_zip_archive_file_stat st;
 		if (!mz_zip_reader_file_stat(&game_zip, i, &st)) continue;
 		if (mz_zip_reader_is_file_a_directory(&game_zip, i)) continue;
 		if (ends_with_ci(st.m_filename, ".cue")) {
+			std::string cue_low = to_lower(basename_str(st.m_filename));
 			std::vector<uint8_t> cdata;
 			if (extract_zip_entry_to_vec(&game_zip, i, cdata)) {
 				std::string ctxt((const char *)cdata.data(), cdata.size());
@@ -989,10 +976,20 @@ bool exowin_prepare_zip(const char *zip_path,
 				while (std::getline(ss, ln)) {
 					std::string tr = trim(ln);
 					if (starts_with_ci(tr, "FILE ")) {
+						std::string ref;
 						size_t q1 = tr.find('"');
 						size_t q2 = (q1 != std::string::npos) ? tr.find('"', q1 + 1) : std::string::npos;
 						if (q1 != std::string::npos && q2 != std::string::npos) {
-							cue_referenced_bins.insert(to_lower(basename_str(tr.substr(q1 + 1, q2 - q1 - 1))));
+							ref = tr.substr(q1 + 1, q2 - q1 - 1);
+						} else {
+							std::string rest = trim(tr.substr(5));
+							size_t sp = rest.find_first_of(" \t");
+							ref = (sp != std::string::npos) ? rest.substr(0, sp) : rest;
+						}
+						if (!ref.empty()) {
+							std::string b_low = to_lower(basename_str(ref));
+							cue_referenced_bins.insert(b_low);
+							cue_to_bins[cue_low].insert(b_low);
 						}
 					}
 				}
@@ -1067,6 +1064,68 @@ bool exowin_prepare_zip(const char *zip_path,
 		if (kind == 0) total_c_bytes += st.m_uncomp_size;
 	}
 
+	// Pre-determine ordered disc list so multi-CD games lazily defer Disc 2+ extraction!
+	std::set<std::string> eager_cd_low;
+	bool lazy_multi_cd = false;
+	{
+		std::map<std::string, std::string> pre_cd_low;
+		std::vector<std::string> pre_cues, pre_isos;
+		for (size_t i = 0; i < entries.size(); i++) {
+			if (entries[i].kind != 1) continue;
+			std::string bl = to_lower(entries[i].base_name);
+			pre_cd_low[bl] = bl;
+			if (ends_with_ci(bl, ".cue")) pre_cues.push_back(bl);
+			else if (ends_with_ci(bl, ".iso") || ends_with_ci(bl, ".gog")) pre_isos.push_back(bl);
+		}
+		std::vector<std::string> pre_order;
+		std::set<std::string> pre_used;
+		for (size_t i = 0; i < plan.cd_refs.size(); i++) {
+			std::string rl = to_lower(plan.cd_refs[i]);
+			if (pre_cd_low.count(rl) && !pre_used.count(rl)) { pre_order.push_back(rl); pre_used.insert(rl); }
+		}
+		std::sort(pre_cues.begin(), pre_cues.end());
+		std::sort(pre_isos.begin(), pre_isos.end());
+		for (size_t i = 0; i < pre_cues.size(); i++)
+			if (!pre_used.count(pre_cues[i])) { pre_order.push_back(pre_cues[i]); pre_used.insert(pre_cues[i]); }
+		for (size_t i = 0; i < pre_isos.size(); i++)
+			if (!pre_used.count(pre_isos[i])) { pre_order.push_back(pre_isos[i]); pre_used.insert(pre_isos[i]); }
+
+		if (pre_order.size() > 1) {
+			std::string disc1 = pre_order[0];
+			bool disc1_tracks_ok = true;
+			eager_cd_low.insert(disc1);
+			auto ctb = cue_to_bins.find(disc1);
+			if (ctb != cue_to_bins.end() && !ctb->second.empty()) {
+				bool matched_any = false;
+				for (auto it = ctb->second.begin(); it != ctb->second.end(); ++it) {
+					eager_cd_low.insert(*it);
+					if (pre_cd_low.count(*it)) matched_any = true;
+				}
+				if (!matched_any) disc1_tracks_ok = false;
+			} else if (ends_with_ci(disc1, ".cue")) {
+				disc1_tracks_ok = false;
+			}
+			if (ends_with_ci(disc1, ".ccd") && disc1.size() > 4) {
+				std::string stem = disc1.substr(0, disc1.size() - 4);
+				eager_cd_low.insert(stem + ".img");
+				eager_cd_low.insert(stem + ".bin");
+				eager_cd_low.insert(stem + ".sub");
+			}
+			if (disc1_tracks_ok) {
+				lazy_multi_cd = true;
+				for (size_t i = 0; i < entries.size(); i++) {
+					if (entries[i].kind != 1) continue;
+					std::string bl = to_lower(entries[i].base_name);
+					if (ends_with_ci(bl, ".cue") || ends_with_ci(bl, ".ccd")) {
+						eager_cd_low.insert(bl);
+					} else if (!eager_cd_low.count(bl)) {
+						if (total_work_bytes >= entries[i].uncomp_size) total_work_bytes -= entries[i].uncomp_size;
+					}
+				}
+			}
+		}
+	}
+
 	uint64_t done_bytes = 0;
 	std::string c_vhd_path = game_cache_dir + "/c.vhd";
 	std::string c_vhd_tmp  = game_cache_dir + "/c.vhd.tmp";
@@ -1076,7 +1135,7 @@ bool exowin_prepare_zip(const char *zip_path,
 		progress_cb("Preparing eXoWin3x", short_name.c_str(), 1, 100);
 	}
 
-	// 6. Extract CD & Floppy images to cache/<ShortName>/cd/
+	// 6. Extract CD (Disc 1 eager, Disc 2+ lazy) & Floppy images to cache/<ShortName>/cd/
 	std::map<std::string, std::string> extracted_cd_by_low;
 	std::vector<std::string> extracted_cues;
 	std::vector<std::string> extracted_isos;
@@ -1088,20 +1147,17 @@ bool exowin_prepare_zip(const char *zip_path,
 			? (cd_dir + "/" + entries[i].base_name)
 			: (game_cache_dir + "/" + entries[i].base_name);
 
-		FILE *fp = fopen(dst.c_str(), "wb");
-		if (!fp) {
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "Cannot write %s", dst.c_str());
-			return false;
-		}
-		FileStreamCtx fctx = { fp, &done_bytes, total_work_bytes, progress_cb, entries[i].base_name.c_str(), done_bytes };
-		mz_bool ok = mz_zip_reader_extract_to_callback(&game_zip, entries[i].idx, file_miniz_write_cb, &fctx, 0);
-		fclose(fp);
-		if (!ok) {
-			unlink(dst.c_str());
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "ZIP extract failed: %s", entries[i].rel_path.c_str());
-			return false;
+		bool defer_extract = (entries[i].kind == 1 && lazy_multi_cd && !eager_cd_low.count(to_lower(entries[i].base_name)));
+		if (!defer_extract) {
+			bool ok = exo_extract_zip_entry_fast(&game_zip, zip_path, entries[i].idx, dst.c_str(),
+			                                     &done_bytes, total_work_bytes, progress_cb,
+			                                     "Extracting CD/Disk", entries[i].base_name.c_str());
+			if (!ok) {
+				unlink(dst.c_str());
+				mz_zip_reader_end(&game_zip);
+				snprintf(out->error, sizeof(out->error), "ZIP extract failed: %s", entries[i].rel_path.c_str());
+				return false;
+			}
 		}
 
 		if (entries[i].kind == 1) {
@@ -1146,15 +1202,9 @@ bool exowin_prepare_zip(const char *zip_path,
 	// 7A. Mode 1: Bootable HDD .img inside zip (e.g. JackAtic/i150_304.img)
 	if (plan.boot_hdd_mode && boot_hdd_entry_idx >= 0) {
 		const ZipEntryInfo &bi = entries[boot_hdd_entry_idx];
-		FILE *fp = fopen(c_vhd_tmp.c_str(), "wb");
-		if (!fp) {
-			mz_zip_reader_end(&game_zip);
-			snprintf(out->error, sizeof(out->error), "Cannot create %s", c_vhd_tmp.c_str());
-			return false;
-		}
-		FileStreamCtx fctx = { fp, &done_bytes, total_work_bytes, progress_cb, bi.base_name.c_str(), done_bytes };
-		mz_bool ok = mz_zip_reader_extract_to_callback(&game_zip, bi.idx, file_miniz_write_cb, &fctx, 0);
-		fclose(fp);
+		bool ok = exo_extract_zip_entry_fast(&game_zip, zip_path, bi.idx, c_vhd_tmp.c_str(),
+		                                     &done_bytes, total_work_bytes, progress_cb,
+		                                     "Extracting CD/Disk", bi.base_name.c_str());
 		mz_zip_reader_end(&game_zip);
 
 		if (!ok || !vhd_append_footer(c_vhd_tmp.c_str())) {
@@ -1443,6 +1493,7 @@ bool exowin_prepare_zip(const char *zip_path,
 
 	// 8. Populate result & save cache state
 	snprintf(out->short_name, sizeof(out->short_name), "%s", short_name.c_str());
+	snprintf(out->game_cache_dir, sizeof(out->game_cache_dir), "%s", game_cache_dir.c_str());
 	snprintf(out->c_vhd_path, sizeof(out->c_vhd_path), "%s", c_vhd_path.c_str());
 	out->cd_count = 0;
 	for (size_t i = 0; i < ordered_cds.size() && i < EXOWIN_MAX_CDS; i++) {

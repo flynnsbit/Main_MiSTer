@@ -11,6 +11,7 @@ typedef struct {
 	bool ok;
 	char error[256];
 	char short_name[64];
+	char game_cache_dir[1024];
 	char c_vhd_path[1024];
 	char cd_paths[EXOWIN_MAX_CDS][1024];
 	int  cd_count;

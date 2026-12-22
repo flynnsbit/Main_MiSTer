@@ -174,7 +174,7 @@ uint64_t Fat32VhdWriter::cluster_offset(uint32_t clus) const
 	return ((uint64_t)data_start_lba_ + (uint64_t)(clus - 2) * (uint64_t)spc_) * 512ULL;
 }
 
-static const size_t VHD_WR_BUF_CAP = 1024 * 1024; // 1 MiB sequential write buffer
+static const size_t VHD_WR_BUF_CAP = 4 * 1024 * 1024; // 4 MiB sequential write buffer (saturates sync exFAT on MiSTer)
 
 bool Fat32VhdWriter::flush_wr_buf()
 {

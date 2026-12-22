@@ -77,6 +77,16 @@ typedef struct {
 	void (*request_exit)(void *opaque);
 } exo_hypercall_ops_t;
 
+// Ensure a cached CD image (and for .cue, all referenced .bin/.img/.wav tracks)
+// has been extracted from source_zip_path. Used for lazy Disc 2+ swapping via
+// Ctrl+F4 or guest Z:\IMGMOUNT on both eXoDOS and eXoWin3x.
+bool exodos_ensure_cd_extracted(const char *cd_path,
+                                const char *game_cache_dir,
+                                const char *source_zip_path,
+                                exodos_progress_fn progress_cb,
+                                char *err_buf,
+                                size_t err_buf_sz);
+
 // Execute a live "@EXO:<CMD> <args>" hypercall from DOS guest.
 // Returns true on success (ATA ERR=0), false on failure (ATA ERR=1).
 bool exodos_handle_hypercall(const char *pkt,

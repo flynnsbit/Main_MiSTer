@@ -355,7 +355,17 @@ int x86_exo_hypercall(const char *pkt)
 int x86_exo_next_cd()
 {
 	if (active_exo_cd_count <= 1) return 0;
-	active_exo_cd_idx = (active_exo_cd_idx + 1) % active_exo_cd_count;
+	int next_idx = (active_exo_cd_idx + 1) % active_exo_cd_count;
+	char err[256] = {};
+	if (!exodos_ensure_cd_extracted(active_exo_cds[next_idx], active_exo_cache_dir, active_exo_source_zip,
+	                                exowin_osd_progress, err, sizeof(err)))
+	{
+		ProgressMessage(0, 0, 0, 0);
+		InfoMessage(err[0] ? err : "Failed to extract next disc", 4000, "CD Swap Error");
+		return 0;
+	}
+	ProgressMessage(0, 0, 0, 0);
+	active_exo_cd_idx = next_idx;
 	exo_cb_mount_image(NULL, 4, active_exo_cds[active_exo_cd_idx]);
 	char toast[128];
 	snprintf(toast, sizeof(toast), "CD Disc %d/%d", active_exo_cd_idx + 1, active_exo_cd_count);
@@ -526,10 +536,12 @@ int x86_load_exowin_zip(const char *filename)
 	}
 
 	snprintf(active_exowin_zip, sizeof(active_exowin_zip), "%s", filename);
-	active_exo_cache_dir[0] = 0;
-	active_exo_source_zip[0] = 0;
+	snprintf(active_exo_cache_dir, sizeof(active_exo_cache_dir), "%s", res.game_cache_dir);
+	snprintf(active_exo_source_zip, sizeof(active_exo_source_zip), "%s", full_zip);
 	active_exo_cd_count = 0;
+	active_exo_cd_idx = 0;
 	active_exo_floppy_count = 0;
+	active_exo_floppy_idx = 0;
 	for (int i = 0; i < res.cd_count && i < EXODOS_MAX_DISCS; i++)
 	{
 		snprintf(active_exo_cds[i], sizeof(active_exo_cds[i]), "%s", res.cd_paths[i]);
