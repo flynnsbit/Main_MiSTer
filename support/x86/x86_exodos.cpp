@@ -502,6 +502,14 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 		if (kw == "echo" && args.size() == 2 && d_lower(args[1]) == "off") continue;
 		if (kw == "c:" && plan.autoexec.empty()) continue;
 
+		// Hardware adaptation for dosbox.conf machine=tandy on VGA/S3 hardware:
+		// Maniac Mansion Enhanced's dosbox.conf explicitly passes `@maniac p` (Tandy/PCjr Mode 09h),
+		// which standard VGA BIOSes ignore; switch the dosbox.conf flag to EGA (`e`) while keeping the ZIP untouched.
+		if (plan.machine == "tandy" && kw == "maniac" && args.size() == 2 && d_lower(args[1]) == "p") {
+			cmd = "maniac e";
+			raw_cmd = silent ? "@maniac e" : "maniac e";
+		}
+
 		// Preserve all other real DOS / DOSBox commands verbatim (call run, cd, loadfix, mixer, config, ver, echo, etc.)
 		plan.autoexec.push_back(silent ? ("@" + cmd) : raw_cmd);
 	}
@@ -550,6 +558,45 @@ static void d_normalize_cue(const std::string &cue_path, const std::string &cd_d
 		std::ofstream out(cue_path.c_str(), std::ios::binary | std::ios::trunc);
 		for (size_t i = 0; i < lines.size(); i++) out << lines[i] << "\r\n";
 	}
+}
+
+// If a standalone .img/.bin/.iso CD image is actually a raw 2352-byte/sector Mode-1 or Mode-2
+// image (CD001 at 16*2352+17 or 16*2352+25) without a .cue sheet, synthesize a 3-line .cue
+// wrapper so both MiSTer ide.cpp and QEMU mount it cleanly as 2352-byte sectors!
+static std::string d_wrap_raw2352_cue(const std::string &img_path, const std::string &cd_dir)
+{
+	if (d_ends_with_ci(img_path, ".cue") || d_ends_with_ci(img_path, ".ccd")) return img_path;
+	FILE *f = fopen(img_path.c_str(), "rb");
+	if (!f) return img_path;
+	uint8_t buf[6];
+	const char *mode = NULL;
+	// Check standard 2048-byte ISO first (16*2048 + 1 = 0x8001)
+	if (fseeko(f, 0x8000, SEEK_SET) == 0 && fread(buf, 1, 6, f) == 6 && buf[0] == 1 && memcmp(buf + 1, "CD001", 5) == 0) {
+		fclose(f);
+		return img_path;
+	}
+	// Check raw 2352-byte Mode 1 (16*2352 + 16 = 0x9310)
+	if (fseeko(f, 0x9310, SEEK_SET) == 0 && fread(buf, 1, 6, f) == 6 && buf[0] == 1 && memcmp(buf + 1, "CD001", 5) == 0) {
+		mode = "MODE1/2352";
+	} else if (fseeko(f, 0x9318, SEEK_SET) == 0 && fread(buf, 1, 6, f) == 6 && buf[0] == 1 && memcmp(buf + 1, "CD001", 5) == 0) {
+		mode = "MODE2/2352";
+	}
+	fclose(f);
+	if (!mode) return img_path;
+
+	std::string base = d_basename(img_path);
+	std::string stem = base;
+	size_t dot = stem.rfind('.');
+	if (dot != std::string::npos) stem = stem.substr(0, dot);
+	std::string cue_path = cd_dir + "/" + stem + ".cue";
+	if (!d_file_exists(cue_path)) {
+		std::ofstream out(cue_path.c_str(), std::ios::binary | std::ios::trunc);
+		if (!out.is_open()) return img_path;
+		out << "FILE \"" << base << "\" BINARY\r\n"
+		    << "  TRACK 01 " << mode << "\r\n"
+		    << "    INDEX 01 00:00:00\r\n";
+	}
+	return cue_path;
 }
 
 static bool d_iso_has_mac_collision(const std::string &cd_path)
@@ -1151,6 +1198,20 @@ bool exodos_prepare_zip(const char *zip_path,
 
 	for (size_t i = 0; i < ext_cues.size(); i++) d_normalize_cue(ext_cues[i], cd_dir);
 
+	// Auto-wrap raw 2352-byte/sector standalone .img/.bin/.iso CD images in a synthesized .cue sheet!
+	for (auto it = cd_by_low.begin(); it != cd_by_low.end(); ++it) {
+		if (!d_ends_with_ci(it->second, ".cue") && !d_ends_with_ci(it->second, ".ccd") && d_file_exists(it->second)) {
+			// Skip if already referenced by an existing .cue
+			if (!cue_bins.count(it->first)) {
+				std::string wrapped = d_wrap_raw2352_cue(it->second, cd_dir);
+				if (wrapped != it->second) {
+					it->second = wrapped;
+					ext_cues.push_back(wrapped);
+				}
+			}
+		}
+	}
+
 	// Order CDs: dosbox.conf order first, then remaining .cue/.iso
 	std::vector<std::string> ordered_cds;
 	std::set<std::string> used_cds;
@@ -1241,22 +1302,37 @@ bool exodos_prepare_zip(const char *zip_path,
 			return false;
 		}
 
-		// Calculate dynamic VHD size: non-CD payload + GUS (~8 MB) + 32 MB headroom, min 64 MB
-		uint64_t est_bytes = total_c_bytes + (include_gus ? (10ULL * 1024 * 1024) : 0);
-		uint32_t c_mb = (uint32_t)((est_bytes / (1024ULL * 1024ULL)) + 32);
-		if (c_mb < 64) c_mb = 64;
-		c_mb = (c_mb + 15) & ~15U;
+		// Calculate cluster-aware VHD size: exact per-file cluster rounding + directory overhead + GUS + 64 MB headroom.
+		// Use FAT16 (<= 512 MB, 2-8 KB clusters) for full retro INT 25h / <500 MB game compatibility, and
+		// automatically switch to FAT32 (> 512 MB, 4 KB clusters) so giant multi-thousand-file games (e.g. Daggerfall)
+		// never waste 32 KB/file slack or run out of FAT16 clusters.
+		uint64_t est_4k = 0, est_8k = 0;
+		uint64_t c_file_cnt = 0;
+		for (size_t i = 0; i < entries.size(); i++) {
+			if (entries[i].kind != 0) continue;
+			c_file_cnt++;
+			uint64_t sz = entries[i].size ? entries[i].size : 1;
+			est_4k += (sz + 4095ULL) & ~4095ULL;
+			est_8k += (sz + 8191ULL) & ~8191ULL;
+		}
+		uint64_t dir_overhead = (c_file_cnt / 8ULL + 64ULL) * 8192ULL;
+		uint64_t gus_bytes    = include_gus ? (12ULL * 1024 * 1024) : 0;
+		uint32_t c_mb_16      = (uint32_t)(((est_8k + dir_overhead + gus_bytes) / (1024ULL * 1024ULL)) + 48);
+		if (c_mb_16 < 64) c_mb_16 = 64;
+		c_mb_16 = (c_mb_16 + 15) & ~15U;
 
 		Fat32VhdWriter vhd;
 		bool vhd_ok = false;
-		if (c_mb <= 1984 && i_vbr16 >= 0 && d_extract_entry_vec(&base_zip, i_vbr16, vbr16_b) && vbr16_b.size() == 512) {
-			vhd_ok = vhd.init_fat16(c_vhd_tmp.c_str(), c_mb, mbr_b.data(), vbr16_b.data(), "EXODOS");
+		if (c_mb_16 <= 512 && i_vbr16 >= 0 && d_extract_entry_vec(&base_zip, i_vbr16, vbr16_b) && vbr16_b.size() == 512) {
+			vhd_ok = vhd.init_fat16(c_vhd_tmp.c_str(), c_mb_16, mbr_b.data(), vbr16_b.data(), "EXODOS");
 			used_fat16 = true;
 		} else if (i_vbr0 >= 0 && i_vbr2 >= 0 &&
 		           d_extract_entry_vec(&base_zip, i_vbr0, vbr0_b) && vbr0_b.size() == 512 &&
 		           d_extract_entry_vec(&base_zip, i_vbr2, vbr2_b) && vbr2_b.size() == 512) {
-			if (c_mb < 96) c_mb = 96;
-			vhd_ok = vhd.init(c_vhd_tmp.c_str(), c_mb, mbr_b.data(), vbr0_b.data(), vbr2_b.data(), "EXODOS");
+			uint32_t c_mb_32 = (uint32_t)(((est_4k + dir_overhead + gus_bytes) / (1024ULL * 1024ULL)) + 96);
+			if (c_mb_32 < 96) c_mb_32 = 96;
+			c_mb_32 = (c_mb_32 + 15) & ~15U;
+			vhd_ok = vhd.init(c_vhd_tmp.c_str(), c_mb_32, mbr_b.data(), vbr0_b.data(), vbr2_b.data(), "EXODOS");
 			used_fat16 = false;
 		}
 		if (!vhd_ok) {
@@ -1363,18 +1439,19 @@ bool exodos_prepare_zip(const char *zip_path,
 
 		// Generate exact per-game CONFIG.SYS driven by dosbox.conf
 		// Always exclude C000-CFFF (VGA BIOS + MiSTer CE00-CFFF HPS shared mailbox + option ROMs),
-		// include B000-B7FF (32 KB monochrome text RAM -> UMBs for 615+ KB free conventional RAM),
-		// and place the 64 KB EMS page frame cleanly at D000 with an 8 MB EMS cap (rest stays XMS/DPMI).
+		// keep B000-B7FF free for Monochrome Mode 7 (Frotz/HGG) and DOS/4GW games (Need for Speed SE),
+		// and place the 64 KB EMS page frame cleanly at D000 with bare RAM (dynamic shared EMS/XMS/VCPI
+		// pool up to all available extended memory without pausing on <= 32 MB machines).
 		std::string config_sys = "REM eXoDOS Native Direct-ZIP Container\r\n";
 		bool use_umb = false;
 		if (plan.xms_enabled) {
 			config_sys += "DEVICE=C:\\DOS\\HIMEM.SYS /TESTMEM:OFF\r\n";
 			if (plan.ems_enabled) {
-				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE RAM 8192 I=B000-B7FF X=C000-CFFF FRAME=D000\r\n";
+				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE RAM X=C000-CFFF FRAME=D000\r\n";
 				config_sys += plan.umb_enabled ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";
 				use_umb = plan.umb_enabled;
 			} else if (plan.umb_enabled) {
-				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE NOEMS I=B000-B7FF X=C000-CFFF\r\n";
+				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE NOEMS X=C000-CFFF\r\n";
 				config_sys += "DOS=HIGH,UMB\r\n";
 				use_umb = true;
 			} else {
@@ -1422,8 +1499,10 @@ bool exodos_prepare_zip(const char *zip_path,
 			"SET COPYCMD=/Y\r\n"
 			"SET TEMP=C:\\TMP\r\n"
 			"SET TMP=C:\\TMP\r\n"
-			"C:\\DOS\\SUBST.EXE Z: C:\\EXO_Z\r\n"
-			"SET PATH=C:\\;Z:\\;C:\\DOS;C:\\DRIVERS\r\n";
+			"C:\\DOS\\SUBST.EXE Z: C:\\EXO_Z\r\n";
+		autoexec += include_gus
+			? "SET PATH=C:\\;Z:\\;C:\\DOS;C:\\DRIVERS;C:\\ULTRASND\r\n"
+			: "SET PATH=C:\\;Z:\\;C:\\DOS;C:\\DRIVERS\r\n";
 		autoexec += std::string(lh_pfx) + "Z:\\EXOSH.COM\r\n";
 
 		if (plan.sbtype != "none") {
@@ -1703,8 +1782,12 @@ static std::string resolve_media_file(const std::string &req,
 		std::string dir = order[i][0] ? (game_cache_dir + "/" + order[i]) : game_cache_dir;
 		std::string hit = d_find_child_ci(dir, base);
 		if (!hit.empty() && d_file_exists(hit)) {
-			if (eager_extract && !prefer_floppy && (d_ends_with_ci(hit, ".cue") || d_ends_with_ci(hit, ".ccd"))) {
-				exodos_ensure_cd_extracted(hit.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+			if (eager_extract && !prefer_floppy) {
+				if (d_ends_with_ci(hit, ".cue") || d_ends_with_ci(hit, ".ccd")) {
+					exodos_ensure_cd_extracted(hit.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+				} else {
+					hit = d_wrap_raw2352_cue(hit, d_dirname(hit));
+				}
 			}
 			return hit;
 		}
@@ -1731,8 +1814,12 @@ static std::string resolve_media_file(const std::string &req,
 					bool ok = exo_extract_zip_entry_fast(&z, source_zip_path, i, dst.c_str(), NULL, 0, NULL, NULL, NULL);
 					mz_zip_reader_end(&z);
 					if (ok) {
-						if (!prefer_floppy && (d_ends_with_ci(dst, ".cue") || d_ends_with_ci(dst, ".ccd"))) {
-							exodos_ensure_cd_extracted(dst.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+						if (!prefer_floppy) {
+							if (d_ends_with_ci(dst, ".cue") || d_ends_with_ci(dst, ".ccd")) {
+								exodos_ensure_cd_extracted(dst.c_str(), game_cache_dir.c_str(), source_zip_path, NULL, NULL, 0);
+							} else {
+								dst = d_wrap_raw2352_cue(dst, dst_dir);
+							}
 						}
 						return dst;
 					}
