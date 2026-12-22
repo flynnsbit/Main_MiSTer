@@ -788,7 +788,7 @@ static uint16_t mode_sense(drive_t *drv, int page)
 	/* Mode Parameter Header (response for 10-byte MODE SENSE) SPC-2 Table 148 */
 	*write++ = 0x00;    /* MODE DATA LENGTH                     (MSB) */
 	*write++ = 0x00;    /*                                      (LSB) */
-	*write++ = 0x00;    /* MEDIUM TYPE */
+	*write++ = drv->load_state ? 0x70 : ((drv->track_cnt > 2) ? 0x03 : 0x01); /* MEDIUM TYPE (SFF-8020i Table 100) */
 	*write++ = 0x00;    /* DEVICE-SPECIFIC PARAMETER */
 	*write++ = 0x00;    /* Reserved */
 	*write++ = 0x00;    /* Reserved */

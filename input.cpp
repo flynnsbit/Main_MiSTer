@@ -6267,6 +6267,10 @@ int input_test(int getchar)
 						if(isXmlName(cmd)) xml_load(cmd + 10);
 						else fpga_load_rbf(cmd + 10);
 					}
+					else if (!strncmp(cmd, "load_exozip ", 12))
+					{
+						if (is_x86() && x86_load_exowin_zip(cmd + 12)) MenuHide();
+					}
 					else if (!strncmp(cmd, "screenshot", 10))
 					{
 						char *p = cmd + 10;

@@ -32,18 +32,68 @@ new_int21:
 
 .do_30:
     ; Call original INT 21h AH=30h first to preserve BH/BL/CX, then patch AL/AH
+    ; UNLESS the caller is MS-DOS 7.1's own COMMAND.COM / SUBST / MSCDEX / MEM!
     pushf
     call far [cs:old_int21]
+    call is_dos7_system_prog
+    jc .skip_spoof
     mov al, [cs:fake_maj]
     mov ah, [cs:fake_min]
+.skip_spoof:
     iret
 
 .do_3306:
     pushf
     call far [cs:old_int21]
+    call is_dos7_system_prog
+    jc .skip_spoof
     mov bl, [cs:fake_maj]
     mov bh, [cs:fake_min]
     iret
+
+; Returns CF=1 if current PSP's MCB name is COMMAND / SUBST / MSCDEX / MEM / ATTRIB / XCOPY
+is_dos7_system_prog:
+    push ax
+    push bx
+    push es
+    mov ah, 0x51                ; Get current PSP -> BX (safe inside INT 21h)
+    pushf
+    call far [cs:old_int21]
+    test bx, bx
+    jz .not_sys
+    dec bx
+    mov es, bx
+    cmp word [es:8], 'CO'       ; "COMMAND" -> byte[8]='C', byte[9]='O'
+    jne .chk_sub
+    cmp word [es:10], 'MM'
+    je .is_sys
+.chk_sub:
+    cmp word [es:8], 'SU'       ; "SUBST"
+    jne .chk_msc
+    cmp word [es:10], 'BS'
+    je .is_sys
+.chk_msc:
+    cmp word [es:8], 'MS'       ; "MSCDEX"
+    jne .chk_mem
+    cmp word [es:10], 'CD'
+    je .is_sys
+.chk_mem:
+    cmp word [es:8], 'ME'       ; "MEM\0"
+    jne .not_sys
+    cmp word [es:10], 0x004D
+    je .is_sys
+.not_sys:
+    pop es
+    pop bx
+    pop ax
+    clc
+    ret
+.is_sys:
+    pop es
+    pop bx
+    pop ax
+    stc
+    ret
 
 tsr_end:
 

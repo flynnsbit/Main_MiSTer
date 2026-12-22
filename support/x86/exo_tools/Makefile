@@ -4,7 +4,8 @@ OUT  ?= bin
 
 TOOLS := IMGMOUNT.COM MOUNT.COM BOOT.COM CYCLES.COM CONFIG.COM \
          SBSETUP.COM MIXER.COM LOADFIX.COM VER.COM RESCAN.COM \
-         KEYB.COM IPXNET.COM EXOEXIT.COM EXOSH.COM
+         KEYB.COM IPXNET.COM EXOEXIT.COM EXOSH.COM R200FIX.COM \
+         CHOICE.COM
 
 all: $(OUT) $(addprefix $(OUT)/,$(TOOLS)) $(OUT)/vbr_fat16.bin
 
@@ -52,6 +53,12 @@ $(OUT)/EXOEXIT.COM: exoexit.asm exo_ata.inc
 
 $(OUT)/EXOSH.COM: exosh.asm
 	$(NASM) -f bin -o $@ exosh.asm
+
+$(OUT)/R200FIX.COM: r200fix.asm
+	$(NASM) -f bin -o $@ r200fix.asm
+
+$(OUT)/CHOICE.COM: choice.asm
+	$(NASM) -f bin -o $@ choice.asm
 
 $(OUT)/vbr_fat16.bin: vbr_fat16.asm
 	$(NASM) -f bin -o $@ vbr_fat16.asm

@@ -319,8 +319,11 @@ struct ExoDosPlan {
 	std::vector<std::string> cd_refs;
 	std::vector<std::string> floppy_refs;
 	std::string mount_a_subdir;   // zip-relative subdir for `mount a <dir> -t floppy`
+	std::string mount_b_subdir;   // zip-relative subdir for `mount b <dir>` -> SUBST B:
+	std::vector<std::pair<char, std::string>> mount_subst_drives; // extra `mount <d> <dir>` -> SUBST
 	std::string mount_d_subdir;   // zip-relative subdir for `mount d <dir> -t cdrom`
 	std::string mount_d_label;    // -label for `mount d -t cdrom`
+	char cd_drive_letter;         // default 'D', or letter from `imgmount/mount <drv> ... -t cdrom`
 	std::vector<std::string> autoexec;
 
 	ExoDosPlan()
@@ -328,7 +331,8 @@ struct ExoDosPlan {
 		  sbtype("sb16"), sb_irq(7), sb_dma(1), sb_hdma(5),
 		  gus_explicit(false), gus_enabled(false), mididevice("auto"),
 		  ems_enabled(true), xms_enabled(true), umb_enabled(true),
-		  mount_c_keep_shortdir(false), boot_hdd_mode(false), boot_floppy_mode(false)
+		  mount_c_keep_shortdir(false), boot_hdd_mode(false), boot_floppy_mode(false),
+		  cd_drive_letter('D')
 	{}
 };
 
@@ -440,17 +444,24 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 				}
 				continue;
 			}
-			if (drv == "a" && mtype == "floppy") {
+			if (drv == "a" && (mtype == "floppy" || mtype == "dir")) {
 				std::string sub = extract_zip_rel_from_dosbox_path(args[2], short_name);
-				if (!sub.empty()) plan.mount_a_subdir = sub;
+				plan.mount_a_subdir = sub.empty() ? "." : sub;
 				continue;
 			}
-			if (drv == "d" && mtype == "cdrom") {
+			if (mtype == "cdrom" && drv.size() == 1 && isalpha((unsigned char)drv[0])) {
+				plan.cd_drive_letter = (char)toupper((unsigned char)drv[0]);
 				std::string sub = extract_zip_rel_from_dosbox_path(args[2], short_name);
-				if (!sub.empty()) {
-					plan.mount_d_subdir = sub;
-					plan.mount_d_label = mlabel.empty() ? d_upper(short_name) : mlabel;
-				}
+				plan.mount_d_subdir = sub.empty() ? "." : sub;
+				plan.mount_d_label = mlabel.empty() ? d_upper(short_name) : mlabel;
+				continue;
+			}
+			if ((mtype == "dir" || mtype == "floppy") && drv.size() == 1 && isalpha((unsigned char)drv[0]) && drv != "c" && drv != "a") {
+				char dl = (char)toupper((unsigned char)drv[0]);
+				std::string sub = extract_zip_rel_from_dosbox_path(args[2], short_name);
+				std::string rel = sub.empty() ? "." : sub;
+				if (dl == 'B') plan.mount_b_subdir = rel;
+				else plan.mount_subst_drives.push_back(std::make_pair(dl, rel));
 				continue;
 			}
 			continue;
@@ -458,21 +469,29 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 
 		if (kw == "imgmount" && args.size() >= 3) {
 			std::string drv = d_lower(args[1]);
+			std::string imtype, imfs, imide;
 			std::vector<std::string> files;
 			for (size_t i = 2; i < args.size(); i++) {
 				if (!args[i].empty() && args[i][0] == '-') {
 					std::string fl = d_lower(args[i]);
-					if (fl == "-t" || fl == "-fs" || fl == "-ide" || fl == "-size") i++;
+					if (fl == "-t" && i + 1 < args.size()) { imtype = d_lower(args[++i]); }
+					else if (fl == "-fs" && i + 1 < args.size()) { imfs = d_lower(args[++i]); }
+					else if (fl == "-ide" && i + 1 < args.size()) { imide = d_lower(args[++i]); }
+					else if (fl == "-size" && i + 1 < args.size()) { i++; }
 					continue;
 				}
 				files.push_back(args[i]);
 			}
-			if (drv == "c" || drv == "2") {
+			bool is_cd_type = (imtype == "cdrom" || imtype == "iso" || imfs == "iso" || imide == "2m");
+			if ((drv == "c" || drv == "2") && !is_cd_type) {
 				if (!files.empty()) {
 					plan.boot_hdd_mode = true;
 					plan.boot_hdd_img = d_basename(files[0]);
 				}
-			} else if (drv == "d") {
+			} else if (drv == "d" || is_cd_type) {
+				if (drv.size() == 1 && isalpha((unsigned char)drv[0])) {
+					plan.cd_drive_letter = (char)toupper((unsigned char)drv[0]);
+				}
 				for (size_t i = 0; i < files.size(); i++) plan.cd_refs.push_back(d_basename(files[i]));
 			} else if (drv == "a" || drv == "0") {
 				for (size_t i = 0; i < files.size(); i++) plan.floppy_refs.push_back(d_basename(files[i]));
@@ -508,6 +527,19 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 		if (plan.machine == "tandy" && kw == "maniac" && args.size() == 2 && d_lower(args[1]) == "p") {
 			cmd = "maniac e";
 			raw_cmd = silent ? "@maniac e" : "maniac e";
+		}
+
+		// Normalize DOSBox forward slashes in `cd` / `chdir` (e.g. Sleepwal: `@cd ocean.cd/sleep`)
+		if ((kw == "cd" || kw == "chdir") && cmd.find('/') != std::string::npos) {
+			for (size_t k = 0; k < cmd.size(); k++) if (cmd[k] == '/') cmd[k] = '\\';
+			raw_cmd = silent ? ("@" + cmd) : cmd;
+		}
+		// Preserve %PATH% when dosbox.conf overwrites `path=c:\;z:\` (e.g. Discworld I)
+		if (kw == "path" || d_starts_with_ci(cmd, "path=")) {
+			if (d_lower(cmd).find("%path%") == std::string::npos) {
+				cmd += ";%PATH%";
+				raw_cmd = silent ? ("@" + cmd) : cmd;
+			}
 		}
 
 		// Preserve all other real DOS / DOSBox commands verbatim (call run, cd, loadfix, mixer, config, ver, echo, etc.)
@@ -914,8 +946,9 @@ bool exodos_prepare_zip(const char *zip_path,
 	for (size_t i = 0; i < plan.boot_floppy_refs.size(); i++) fdd_ref_set.insert(d_lower(plan.boot_floppy_refs[i]));
 	std::string boot_hdd_low = d_lower(plan.boot_hdd_img);
 
-	// Pre-scan .cue files inside zip to identify referenced .bin/.img tracks (overall & per-cue)
+	// Pre-scan .cue files inside zip to identify referenced .bin/.img/.iso tracks (overall, per-cue, and track->cue)
 	std::map<std::string, std::set<std::string>> cue_to_bins;
+	std::map<std::string, std::string> bin_to_cue;
 	for (mz_uint i = 0; i < num_files; i++) {
 		mz_zip_archive_file_stat st;
 		if (!mz_zip_reader_file_stat(&game_zip, i, &st)) continue;
@@ -943,6 +976,7 @@ bool exodos_prepare_zip(const char *zip_path,
 							std::string b_low = d_lower(d_basename(ref));
 							cue_bins.insert(b_low);
 							cue_to_bins[cue_low].insert(b_low);
+							if (!bin_to_cue.count(b_low)) bin_to_cue[b_low] = cue_low;
 						}
 					}
 				}
@@ -964,8 +998,10 @@ bool exodos_prepare_zip(const char *zip_path,
 	std::vector<Entry> entries;
 	entries.reserve(num_files);
 
-	std::string ma_pfx = plan.mount_a_subdir.empty() ? "" : (d_lower(plan.mount_a_subdir) + "/");
-	std::string md_pfx = plan.mount_d_subdir.empty() ? "" : (d_lower(plan.mount_d_subdir) + "/");
+	bool ma_is_root = (plan.mount_a_subdir == ".");
+	bool md_is_root = (plan.mount_d_subdir == ".");
+	std::string ma_pfx = (plan.mount_a_subdir.empty() || ma_is_root) ? "" : (d_lower(plan.mount_a_subdir) + "/");
+	std::string md_pfx = (plan.mount_d_subdir.empty() || md_is_root) ? "" : (d_lower(plan.mount_d_subdir) + "/");
 	std::string extra_sub_pfx = plan.mount_c_extra_sub.empty() ? "" : (d_lower(plan.mount_c_extra_sub) + "/");
 
 	uint64_t total_work_bytes = 0;
@@ -1003,35 +1039,39 @@ bool exodos_prepare_zip(const char *zip_path,
 		std::string crel_low = d_lower(c_rel);
 
 		int kind = 0;
+		bool std_fdd_sz = (st.m_uncomp_size == 163840 || st.m_uncomp_size == 184320 ||
+		                   st.m_uncomp_size == 327680 || st.m_uncomp_size == 368640 ||
+		                   st.m_uncomp_size == 737280 || st.m_uncomp_size == 1228800 ||
+		                   st.m_uncomp_size == 1474560 || st.m_uncomp_size == 2949120);
+		bool in_ma_sub = (!ma_pfx.empty() && d_starts_with_ci(zrel_low, ma_pfx.c_str()));
+		bool in_md_sub = (!md_pfx.empty() && d_starts_with_ci(zrel_low, md_pfx.c_str()));
+		bool is_iso_cd = d_ends_with_ci(base, ".iso") &&
+		                 (cd_ref_set.count(base_low) || d_starts_with_ci(zrel_low, "cd/") ||
+		                  d_starts_with_ci(crel_low, "cd/") || st.m_uncomp_size >= 256 * 1024);
+
 		if (!boot_hdd_low.empty() && base_low == boot_hdd_low) {
 			kind = 2;
 			boot_hdd_idx = (int)entries.size();
-		} else if (fdd_ref_set.count(base_low) ||
-		           d_ends_with_ci(base, ".ima") || d_ends_with_ci(base, ".vfd") ||
-		           (d_ends_with_ci(base, ".img") &&
-		            (d_starts_with_ci(zrel_low, "floppy/") ||
-		             (st.m_uncomp_size > 0 && st.m_uncomp_size <= 2949120 && !d_starts_with_ci(zrel_low, "cd/") && !cd_ref_set.count(base_low) && !cue_bins.count(base_low))))) {
-			// Guard: only treat small .img outside cd/ as floppy if in floppy/ or referenced or standard floppy size
-			bool std_fdd_sz = (st.m_uncomp_size == 163840 || st.m_uncomp_size == 184320 ||
-			                   st.m_uncomp_size == 327680 || st.m_uncomp_size == 368640 ||
-			                   st.m_uncomp_size == 737280 || st.m_uncomp_size == 1228800 ||
-			                   st.m_uncomp_size == 1474560 || st.m_uncomp_size == 2949120);
-			if (fdd_ref_set.count(base_low) || d_ends_with_ci(base, ".ima") || d_ends_with_ci(base, ".vfd") ||
-			    d_starts_with_ci(zrel_low, "floppy/") || std_fdd_sz) {
-				kind = 3;
-			}
+		} else if (!in_ma_sub &&
+		           (fdd_ref_set.count(base_low) ||
+		            d_ends_with_ci(base, ".ima") || d_ends_with_ci(base, ".vfd") ||
+		            (d_ends_with_ci(base, ".img") && std_fdd_sz &&
+		             (d_starts_with_ci(zrel_low, "floppy/") || d_starts_with_ci(crel_low, "floppy/") || plan.boot_floppy_mode) &&
+		             !d_starts_with_ci(zrel_low, "cd/") && !cd_ref_set.count(base_low) && !cue_bins.count(base_low)))) {
+			kind = 3;
 		} else if (cd_ref_set.count(base_low) || cue_bins.count(base_low) ||
-		           d_ends_with_ci(base, ".cue") || d_ends_with_ci(base, ".iso") ||
+		           d_ends_with_ci(base, ".cue") || is_iso_cd ||
 		           d_ends_with_ci(base, ".gog") || d_ends_with_ci(base, ".ccd") ||
 		           d_ends_with_ci(base, ".sub") || d_ends_with_ci(base, ".chd") ||
-		           (d_ends_with_ci(base, ".bin") && (d_starts_with_ci(zrel_low, "cd/") || d_starts_with_ci(crel_low, "cd/") || st.m_uncomp_size > 2 * 1024 * 1024)) ||
-		           (d_ends_with_ci(base, ".img") && (d_starts_with_ci(zrel_low, "cd/") || d_starts_with_ci(crel_low, "cd/") || st.m_uncomp_size > 4 * 1024 * 1024))) {
+		           (d_ends_with_ci(base, ".bin") && (d_starts_with_ci(zrel_low, "cd/") || d_starts_with_ci(crel_low, "cd/"))) ||
+		           (d_ends_with_ci(base, ".img") && (d_starts_with_ci(zrel_low, "cd/") || d_starts_with_ci(crel_low, "cd/")))) {
 			kind = 1;
-		} else if (!ma_pfx.empty() && d_starts_with_ci(zrel_low, ma_pfx.c_str())) {
-			kind = 4;
-		} else if (!md_pfx.empty() && d_starts_with_ci(zrel_low, md_pfx.c_str())) {
+		} else if (in_md_sub && st.m_uncomp_size > 16 * 1024 * 1024) {
+			// Large mount_d_subdir files live on D: ISO only (keep C: lean)
 			kind = 5;
 		}
+		// Note: mount_a_subdir and <=16MB mount_d_subdir entries stay kind = 0 (on C:)
+		// AND are mirrored into ma_stage_dir/md_stage_dir below so both C:\sub\ and A:/D: work!
 
 		// Also check zero-config launch candidates in C: root
 		if (kind == 0) {
@@ -1068,12 +1108,14 @@ bool exodos_prepare_zip(const char *zip_path,
 			std::string bl = d_lower(entries[i].base_name);
 			pre_cd_low[bl] = bl;
 			if (d_ends_with_ci(bl, ".cue")) pre_cues.push_back(bl);
-			else if (d_ends_with_ci(bl, ".iso") || d_ends_with_ci(bl, ".gog") || d_ends_with_ci(bl, ".chd")) pre_isos.push_back(bl);
+			else if (!cue_bins.count(bl) && (d_ends_with_ci(bl, ".iso") || d_ends_with_ci(bl, ".gog") || d_ends_with_ci(bl, ".chd"))) pre_isos.push_back(bl);
 		}
 		std::vector<std::string> pre_order;
 		std::set<std::string> pre_used;
 		for (size_t i = 0; i < plan.cd_refs.size(); i++) {
 			std::string rl = d_lower(plan.cd_refs[i]);
+			auto btc = bin_to_cue.find(rl);
+			if (btc != bin_to_cue.end() && pre_cd_low.count(btc->second)) rl = btc->second;
 			if (pre_cd_low.count(rl) && !pre_used.count(rl)) { pre_order.push_back(rl); pre_used.insert(rl); }
 		}
 		std::sort(pre_cues.begin(), pre_cues.end());
@@ -1168,12 +1210,40 @@ bool exodos_prepare_zip(const char *zip_path,
 		}
 
 		if (k == 1) {
-			cd_by_low[d_lower(entries[i].base_name)] = dst;
+			std::string bl = d_lower(entries[i].base_name);
+			cd_by_low[bl] = dst;
 			if (d_ends_with_ci(dst, ".cue")) ext_cues.push_back(dst);
-			else if (d_ends_with_ci(dst, ".iso") || d_ends_with_ci(dst, ".gog") || d_ends_with_ci(dst, ".chd")) ext_isos.push_back(dst);
+			else if (!cue_bins.count(bl) && (d_ends_with_ci(dst, ".iso") || d_ends_with_ci(dst, ".gog") || d_ends_with_ci(dst, ".chd"))) ext_isos.push_back(dst);
 		} else if (k == 3) {
 			fdd_by_low[d_lower(entries[i].base_name)] = dst;
 			ext_fdds.push_back(dst);
+		}
+	}
+
+	// Mirror C: entries belonging to `mount a <dir>` or `mount d <dir> -t cdrom` into
+	// the FAT12/ISO9660 staging folder while keeping them on C: too (matches DOSBox)!
+	if (ma_is_root || md_is_root || !ma_pfx.empty() || !md_pfx.empty()) {
+		for (size_t i = 0; i < entries.size(); i++) {
+			if (entries[i].kind != 0) continue;
+			std::string zrel_low = d_lower(entries[i].zip_rel);
+			if (ma_is_root || (!ma_pfx.empty() && d_starts_with_ci(zrel_low, ma_pfx.c_str()))) {
+				std::string sub = ma_is_root ? entries[i].zip_rel : entries[i].zip_rel.substr(ma_pfx.size());
+				std::string dst = ma_stage_dir + "/" + sub;
+				d_mkdir_p(d_dirname(dst));
+				if (exo_extract_zip_entry_fast(&game_zip, zip_path, entries[i].idx, dst.c_str(),
+				                               &done_bytes, total_work_bytes, NULL, "", "")) {
+					has_ma_files = true;
+				}
+			}
+			if (md_is_root || (!md_pfx.empty() && d_starts_with_ci(zrel_low, md_pfx.c_str()))) {
+				std::string sub = md_is_root ? entries[i].zip_rel : entries[i].zip_rel.substr(md_pfx.size());
+				std::string dst = md_stage_dir + "/" + sub;
+				d_mkdir_p(d_dirname(dst));
+				if (exo_extract_zip_entry_fast(&game_zip, zip_path, entries[i].idx, dst.c_str(),
+				                               &done_bytes, total_work_bytes, NULL, "", "")) {
+					has_md_files = true;
+				}
+			}
 		}
 	}
 
@@ -1212,18 +1282,24 @@ bool exodos_prepare_zip(const char *zip_path,
 		}
 	}
 
-	// Order CDs: dosbox.conf order first, then remaining .cue/.iso
+	// Order CDs: dosbox.conf order first (resolving raw .img/.iso/.bin refs to their owning .cue!), then remaining .cue/.iso
 	std::vector<std::string> ordered_cds;
 	std::set<std::string> used_cds;
 	for (size_t i = 0; i < plan.cd_refs.size(); i++) {
-		auto it = cd_by_low.find(d_lower(plan.cd_refs[i]));
+		std::string rl = d_lower(plan.cd_refs[i]);
+		auto btc = bin_to_cue.find(rl);
+		if (btc != bin_to_cue.end() && cd_by_low.count(btc->second)) rl = btc->second;
+		auto it = cd_by_low.find(rl);
 		if (it != cd_by_low.end() && !used_cds.count(it->second)) {
 			ordered_cds.push_back(it->second);
 			used_cds.insert(it->second);
 		}
 	}
-	std::sort(ext_cues.begin(), ext_cues.end());
-	std::sort(ext_isos.begin(), ext_isos.end());
+	auto ci_base_less = [](const std::string &a, const std::string &b) {
+		return d_lower(d_basename(a)) < d_lower(d_basename(b));
+	};
+	std::sort(ext_cues.begin(), ext_cues.end(), ci_base_less);
+	std::sort(ext_isos.begin(), ext_isos.end(), ci_base_less);
 	for (size_t i = 0; i < ext_cues.size(); i++)
 		if (!used_cds.count(ext_cues[i])) { ordered_cds.push_back(ext_cues[i]); used_cds.insert(ext_cues[i]); }
 	for (size_t i = 0; i < ext_isos.size(); i++)
@@ -1302,20 +1378,44 @@ bool exodos_prepare_zip(const char *zip_path,
 			return false;
 		}
 
-		// Calculate cluster-aware VHD size: exact per-file cluster rounding + directory overhead + GUS + 64 MB headroom.
-		// Use FAT16 (<= 512 MB, 2-8 KB clusters) for full retro INT 25h / <500 MB game compatibility, and
-		// automatically switch to FAT32 (> 512 MB, 4 KB clusters) so giant multi-thousand-file games (e.g. Daggerfall)
-		// never waste 32 KB/file slack or run out of FAT16 clusters.
-		uint64_t est_4k = 0, est_8k = 0;
+		// Calculate cluster-aware VHD size: exact per-file cluster rounding + per-directory
+		// overhead + GUS + generous headroom. Auto-promote to FAT32 whenever:
+		//  - total size > 512 MB, OR
+		//  - root directory entry count > 440 (FAT16 root is capped at 512 entries!).
+		// Also mirror Fat32VhdWriter::init() exact spc_ tiers (<=512 MB: 4K, <=1024 MB: 8K,
+		// >1024 MB: 16K) so huge file-count packs (e.g. Unlimited Adventures 49,352 files)
+		// never under-allocate when crossing a cluster-size tier boundary.
+		uint64_t est_4k = 0, est_8k = 0, est_16k = 0;
 		uint64_t c_file_cnt = 0;
+		uint64_t root_entries = 0;
+		std::set<std::string> unique_dirs;
 		for (size_t i = 0; i < entries.size(); i++) {
 			if (entries[i].kind != 0) continue;
 			c_file_cnt++;
+			size_t sl = entries[i].c_rel.find('/');
+			if (sl == std::string::npos) {
+				root_entries++;
+			} else {
+				std::string dp = d_lower(d_dirname(entries[i].c_rel));
+				unique_dirs.insert(dp);
+				// Also count top-level folder in root directory
+				unique_dirs.insert(d_lower(entries[i].c_rel.substr(0, sl)));
+			}
 			uint64_t sz = entries[i].size ? entries[i].size : 1;
-			est_4k += (sz + 4095ULL) & ~4095ULL;
-			est_8k += (sz + 8191ULL) & ~8191ULL;
+			est_4k  += (sz + 4095ULL) & ~4095ULL;
+			est_8k  += (sz + 8191ULL) & ~8191ULL;
+			est_16k += (sz + 16383ULL) & ~16383ULL;
 		}
-		uint64_t dir_overhead = (c_file_cnt / 8ULL + 64ULL) * 8192ULL;
+		// Count unique top-level folders toward FAT16 root limit
+		std::set<std::string> root_dirs;
+		for (size_t i = 0; i < entries.size(); i++) {
+			if (entries[i].kind != 0) continue;
+			size_t sl = entries[i].c_rel.find('/');
+			if (sl != std::string::npos) root_dirs.insert(d_lower(entries[i].c_rel.substr(0, sl)));
+		}
+		bool root_ok_fat16 = (root_entries + root_dirs.size()) <= 440;
+		uint64_t dir_overhead = ((uint64_t)unique_dirs.size() + 64ULL) * 8192ULL + (c_file_cnt * 128ULL);
+		if (c_file_cnt > 2000) dir_overhead += (est_4k / 4ULL);
 		uint64_t gus_bytes    = include_gus ? (12ULL * 1024 * 1024) : 0;
 		uint32_t c_mb_16      = (uint32_t)(((est_8k + dir_overhead + gus_bytes) / (1024ULL * 1024ULL)) + 48);
 		if (c_mb_16 < 64) c_mb_16 = 64;
@@ -1323,13 +1423,23 @@ bool exodos_prepare_zip(const char *zip_path,
 
 		Fat32VhdWriter vhd;
 		bool vhd_ok = false;
-		if (c_mb_16 <= 512 && i_vbr16 >= 0 && d_extract_entry_vec(&base_zip, i_vbr16, vbr16_b) && vbr16_b.size() == 512) {
+		if (root_ok_fat16 && c_mb_16 <= 512 && i_vbr16 >= 0 && d_extract_entry_vec(&base_zip, i_vbr16, vbr16_b) && vbr16_b.size() == 512) {
 			vhd_ok = vhd.init_fat16(c_vhd_tmp.c_str(), c_mb_16, mbr_b.data(), vbr16_b.data(), "EXODOS");
 			used_fat16 = true;
 		} else if (i_vbr0 >= 0 && i_vbr2 >= 0 &&
 		           d_extract_entry_vec(&base_zip, i_vbr0, vbr0_b) && vbr0_b.size() == 512 &&
 		           d_extract_entry_vec(&base_zip, i_vbr2, vbr2_b) && vbr2_b.size() == 512) {
 			uint32_t c_mb_32 = (uint32_t)(((est_4k + dir_overhead + gus_bytes) / (1024ULL * 1024ULL)) + 96);
+			if (c_mb_32 > 512) {
+				uint64_t dir_8k = ((uint64_t)unique_dirs.size() + 64ULL) * 8192ULL + (c_file_cnt * 128ULL);
+				uint32_t m8 = (uint32_t)(((est_8k + dir_8k + gus_bytes) / (1024ULL * 1024ULL)) + 96);
+				if (m8 > c_mb_32) c_mb_32 = m8;
+			}
+			if (c_mb_32 > 1024) {
+				uint64_t dir_16k = ((uint64_t)unique_dirs.size() + 64ULL) * 16384ULL + (c_file_cnt * 128ULL);
+				uint32_t m16 = (uint32_t)(((est_16k + dir_16k + gus_bytes) / (1024ULL * 1024ULL)) + 128);
+				if (m16 > c_mb_32) c_mb_32 = m16;
+			}
 			if (c_mb_32 < 96) c_mb_32 = 96;
 			c_mb_32 = (c_mb_32 + 15) & ~15U;
 			vhd_ok = vhd.init(c_vhd_tmp.c_str(), c_mb_32, mbr_b.data(), vbr0_b.data(), vbr2_b.data(), "EXODOS");
@@ -1360,10 +1470,14 @@ bool exodos_prepare_zip(const char *zip_path,
 
 		// Pre-index game file paths so base container files never duplicate files
 		// already bundled by the game zip (e.g. Duke3DAt's own ULTRASND/ tree)
+		// or collide with root-level game files literally named "DOS" (PBArc94) or "TMP" (mugoose2).
 		std::set<std::string> game_files_low;
 		for (size_t i = 0; i < entries.size(); i++) {
 			if (entries[i].kind == 0) game_files_low.insert(d_lower(entries[i].c_rel));
 		}
+		std::string dos_dir = game_files_low.count("dos") ? "_EXODOS" : "DOS";
+		std::string drv_dir = game_files_low.count("drivers") ? "_EXODRV" : "DRIVERS";
+		std::string z_dir   = game_files_low.count("exo_z") ? "_EXOZ" : "EXO_Z";
 
 		// Copy DOS/, DRIVERS/, EXO_Z/, and (if GUS enabled) _gus/ULTRASND/ -> ULTRASND/
 		mz_uint base_cnt = mz_zip_reader_get_num_files(&base_zip);
@@ -1381,6 +1495,12 @@ bool exodos_prepare_zip(const char *zip_path,
 			if (d_starts_with_ci(fn, "_gus/")) {
 				if (!include_gus) continue;
 				dst_rel = fn.substr(5); // strip "_gus/" -> "ULTRASND/..."
+			} else if (d_starts_with_ci(fn, "DOS/") && dos_dir != "DOS") {
+				dst_rel = dos_dir + fn.substr(3);
+			} else if (d_starts_with_ci(fn, "DRIVERS/") && drv_dir != "DRIVERS") {
+				dst_rel = drv_dir + fn.substr(7);
+			} else if (d_starts_with_ci(fn, "EXO_Z/") && z_dir != "EXO_Z") {
+				dst_rel = z_dir + fn.substr(5);
 			}
 			if (game_files_low.count(d_lower(dst_rel))) continue;
 
@@ -1402,8 +1522,27 @@ bool exodos_prepare_zip(const char *zip_path,
 				return false;
 			}
 		}
+		// If no floppy was mounted and A: isn't assigned to an ISO, provide a blank
+		// formatted FAT12 floppy so `IF EXIST A:\...` returns FALSE cleanly instead
+		// of triggering MS-DOS INT 24h "General failure reading drive A / Abort, Retry, Fail?"!
+		if (ordered_fdds.empty() && plan.cd_drive_letter != 'A') {
+			int i_bfdd = mz_zip_reader_locate_file(&base_zip, "_boot/blank_fdd.img", NULL, 0);
+			if (i_bfdd >= 0) {
+				std::vector<uint8_t> fdata;
+				if (d_extract_entry_vec(&base_zip, i_bfdd, fdata) && !fdata.empty()) {
+					std::string bp = fdd_dir + "/blank_a.img";
+					FILE *bf = fopen(bp.c_str(), "wb");
+					if (bf) {
+						fwrite(fdata.data(), 1, fdata.size(), bf);
+						fclose(bf);
+						ordered_fdds.push_back(bp);
+					}
+				}
+			}
+		}
 		mz_zip_reader_end(&base_zip);
-		vhd.ensure_dir("TMP");
+		std::string tmp_dir = game_files_low.count("tmp") ? "_EXOTMP" : "TMP";
+		vhd.ensure_dir(tmp_dir);
 
 		// Stream ALL untouched game files directly into C: VHD (zero game patching!)
 		for (size_t i = 0; i < entries.size(); i++) {
@@ -1438,39 +1577,49 @@ bool exodos_prepare_zip(const char *zip_path,
 		bool use_mscdex = (!ordered_cds.empty()) && d_iso_has_mac_collision(ordered_cds[0]);
 
 		// Generate exact per-game CONFIG.SYS driven by dosbox.conf
-		// Always exclude C000-CFFF (VGA BIOS + MiSTer CE00-CFFF HPS shared mailbox + option ROMs),
-		// keep B000-B7FF free for Monochrome Mode 7 (Frotz/HGG) and DOS/4GW games (Need for Speed SE),
-		// and place the 64 KB EMS page frame cleanly at D000 with bare RAM (dynamic shared EMS/XMS/VCPI
-		// pool up to all available extended memory without pausing on <= 32 MB machines).
+		// Exclude C000-C7FF (32 KB S3 Trio64 VGA BIOS) and CE00-CFFF (MiSTer HPS shared mailbox).
+		// EMM386 automatically scans E000-EFFF (+28 KB UMB on SeaBIOS, +64 KB on MiSTer z486!).
+		// For CD-ROM VGA/SVGA games, also include B000-B7FF (+32 KB UMB -> 84 KB total UMB)
+		// so genuine MSCDEX.EXE loads 100% into Upper Memory (0 B conventional -> 624 KB free!).
+		// For non-CD games, leave B000-B7FF free for Monochrome Mode 7 (Frotz/HGG) & Hercules.
+		// When dosbox.conf sets `ems=false`, skip EMM386.EXE so CPU stays in true real mode.
+		bool has_cd = (!ordered_cds.empty() || !plan.mount_d_subdir.empty());
 		std::string config_sys = "REM eXoDOS Native Direct-ZIP Container\r\n";
 		bool use_umb = false;
-		if (plan.xms_enabled) {
-			config_sys += "DEVICE=C:\\DOS\\HIMEM.SYS /TESTMEM:OFF\r\n";
+		if (plan.xms_enabled || plan.ems_enabled) {
+			config_sys += "DEVICE=C:\\" + dos_dir + "\\HIMEM.SYS /TESTMEM:OFF\r\n";
 			if (plan.ems_enabled) {
-				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE RAM X=C000-CFFF FRAME=D000\r\n";
-				config_sys += plan.umb_enabled ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";
-				use_umb = plan.umb_enabled;
-			} else if (plan.umb_enabled) {
-				config_sys += "DEVICE=C:\\DOS\\EMM386.EXE NOEMS X=C000-CFFF\r\n";
-				config_sys += "DOS=HIGH,UMB\r\n";
-				use_umb = true;
+				std::string inc_b = (has_cd && plan.machine != "hercules") ? " I=B000-B7FF" : "";
+				config_sys += "DEVICE=C:\\" + dos_dir + "\\EMM386.EXE RAM" + inc_b + " X=C000-C7FF X=CE00-CFFF FRAME=D000\r\n";
+				bool want_umb = plan.umb_enabled || (!plan.xms_enabled && plan.ems_enabled);
+				config_sys += want_umb ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";
+				use_umb = want_umb;
 			} else {
 				config_sys += "DOS=HIGH\r\n";
 			}
 		}
 		const char *dev_kw = use_umb ? "DEVICEHIGH=" : "DEVICE=";
-		config_sys += std::string(dev_kw) + "C:\\DOS\\SETVER.EXE\r\n";
-		// Load ATAPI CD-ROM driver when any CD is mounted (or could be mounted via Z:\IMGMOUNT)
-		if (!ordered_cds.empty() || !plan.mount_d_subdir.empty()) {
-			config_sys += std::string(dev_kw) + "C:\\DRIVERS\\VIDE-CDD.SYS /D:IDE-CD\r\n";
+		config_sys += std::string(dev_kw) + "C:\\" + dos_dir + "\\SETVER.EXE\r\n";
+		// Load ATAPI CD-ROM driver when any CD is mounted (standard /D:MSCD001 device name)
+		if (has_cd) {
+			config_sys += std::string(dev_kw) + "C:\\" + drv_dir + "\\VIDE-CDD.SYS /D:MSCD001\r\n";
 		}
-		config_sys +=
-			"FILES=40\r\n"
-			"BUFFERS=15\r\n"
-			"FCBS=1\r\n"
-			"STACKS=0,0\r\n"
-			"LASTDRIVE=Z\r\n"
-			"SHELL=C:\\COMMAND.COM /E:1024 /P\r\n";
+		if (use_umb) {
+			config_sys +=
+				"FILESHIGH=100\r\n"
+				"BUFFERSHIGH=15\r\n"
+				"FCBSHIGH=1\r\n"
+				"STACKSHIGH=0,0\r\n"
+				"LASTDRIVEHIGH=Z\r\n";
+		} else {
+			config_sys +=
+				"FILES=100\r\n"
+				"BUFFERS=15\r\n"
+				"FCBS=1\r\n"
+				"STACKS=0,0\r\n"
+				"LASTDRIVE=Z\r\n";
+		}
+		config_sys += "SHELL=C:\\COMMAND.COM /E:1024 /P\r\n";
 
 		// Determine BLASTER T-code & SBPro flag from dosbox.conf sbtype
 		int sb_t = 6; // SB16 default
@@ -1497,13 +1646,42 @@ bool exodos_prepare_zip(const char *zip_path,
 		std::string autoexec =
 			"@ECHO OFF\r\n"
 			"SET COPYCMD=/Y\r\n"
-			"SET TEMP=C:\\TMP\r\n"
-			"SET TMP=C:\\TMP\r\n"
-			"C:\\DOS\\SUBST.EXE Z: C:\\EXO_Z\r\n";
+			"SET TEMP=C:\\" + tmp_dir + "\r\n"
+			"SET TMP=C:\\" + tmp_dir + "\r\n"
+			"C:\\" + dos_dir + "\\SUBST.EXE Z: C:\\" + z_dir + "\r\n";
+		if (!plan.mount_b_subdir.empty()) {
+			std::string b_target = "C:\\";
+			if (plan.mount_b_subdir != ".") {
+				std::string bs = plan.mount_b_subdir;
+				for (size_t k = 0; k < bs.size(); k++) if (bs[k] == '/') bs[k] = '\\';
+				b_target += bs;
+			}
+			autoexec += "C:\\" + dos_dir + "\\SUBST.EXE B: " + b_target + "\r\n";
+		}
+		for (size_t i = 0; i < plan.mount_subst_drives.size(); i++) {
+			char dl = plan.mount_subst_drives[i].first;
+			if (has_cd && dl == (plan.cd_drive_letter ? plan.cd_drive_letter : 'D')) continue;
+			std::string d_target = "C:\\";
+			if (plan.mount_subst_drives[i].second != ".") {
+				std::string ds = plan.mount_subst_drives[i].second;
+				for (size_t k = 0; k < ds.size(); k++) if (ds[k] == '/') ds[k] = '\\';
+				d_target += ds;
+			}
+			char ddrv[4] = { dl, ':', ' ', 0 };
+			autoexec += "C:\\" + dos_dir + "\\SUBST.EXE " + std::string(ddrv) + d_target + "\r\n";
+		}
 		autoexec += include_gus
-			? "SET PATH=C:\\;Z:\\;C:\\DOS;C:\\DRIVERS;C:\\ULTRASND\r\n"
-			: "SET PATH=C:\\;Z:\\;C:\\DOS;C:\\DRIVERS\r\n";
+			? ("SET PATH=C:\\;Z:\\;C:\\" + dos_dir + ";C:\\" + drv_dir + ";C:\\ULTRASND\r\n")
+			: ("SET PATH=C:\\;Z:\\;C:\\" + dos_dir + ";C:\\" + drv_dir + "\r\n");
+		// Load MSCDEX first so it claims the 32 KB B000-B7FF UMB block cleanly (0 B conventional!)
+		if (has_cd) {
+			char cd_drv[2] = { plan.cd_drive_letter ? plan.cd_drive_letter : 'D', 0 };
+			const char *ems_flag = plan.ems_enabled ? " /E" : "";
+			(void)use_mscdex;
+			autoexec += std::string(lh_pfx) + "C:\\" + dos_dir + "\\MSCDEX.EXE /D:MSCD001 /L:" + cd_drv + ems_flag + " /M:8 >NUL\r\n";
+		}
 		autoexec += std::string(lh_pfx) + "Z:\\EXOSH.COM\r\n";
+		autoexec += std::string(lh_pfx) + "Z:\\R200FIX.COM\r\n";
 
 		if (plan.sbtype != "none") {
 			autoexec += sb_line;
@@ -1514,12 +1692,7 @@ bool exodos_prepare_zip(const char *zip_path,
 			autoexec += "SET ULTRADIR=C:\\ULTRASND\r\n";
 			autoexec += "IF EXIST C:\\ULTRASND\\ULTRINIT.EXE C:\\ULTRASND\\ULTRINIT.EXE -ej >NUL\r\n";
 		}
-		autoexec += std::string("IF EXIST C:\\DRIVERS\\CTMOUSE.EXE ") + lh_pfx + "C:\\DRIVERS\\CTMOUSE.EXE /R2 >NUL\r\n";
-
-		if (!ordered_cds.empty() || !plan.mount_d_subdir.empty()) {
-			if (use_mscdex) autoexec += std::string(lh_pfx) + "C:\\DOS\\MSCDEX.EXE /D:IDE-CD /L:D /M:24 >NUL\r\n";
-			else autoexec += std::string(lh_pfx) + "C:\\DRIVERS\\SHSUCDX.COM /D:IDE-CD /L:D /V /C >NUL\r\n";
-		}
+		autoexec += "IF EXIST C:\\" + drv_dir + "\\CTMOUSE.EXE " + std::string(lh_pfx) + "C:\\" + drv_dir + "\\CTMOUSE.EXE /R2 >NUL\r\n";
 		if (!plan.dos_ver.empty()) {
 			autoexec += "Z:\\VER.COM SET " + plan.dos_ver + "\r\n";
 		}
