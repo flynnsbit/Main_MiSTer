@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 #define EXOWIN_MAX_CDS 8
-#define EXOWIN_ENGINE_VER 1
+#define EXOWIN_ENGINE_VER 3
 
 typedef struct {
 	bool ok;
@@ -17,6 +17,7 @@ typedef struct {
 	int  cd_count;
 	char floppy_path[1024];
 	int  memsize_mb;
+	int  video_card; // 1 = S3 Trio64 (s3trio.drv), 2 = S3 Vision864 (s3vsnd.drv)
 	bool cached;
 	bool boot_hdd_img;
 } exowin_result_t;

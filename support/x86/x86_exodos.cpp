@@ -489,7 +489,8 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 					plan.boot_hdd_img = d_basename(files[0]);
 				}
 			} else if (drv == "d" || is_cd_type) {
-				if (drv.size() == 1 && isalpha((unsigned char)drv[0])) {
+				// Preserve the primary (first) CD drive letter when a game mounts a secondary bonus/demo CD (e.g. stunity D:+E:)
+				if (plan.cd_refs.empty() && drv.size() == 1 && isalpha((unsigned char)drv[0])) {
 					plan.cd_drive_letter = (char)toupper((unsigned char)drv[0]);
 				}
 				for (size_t i = 0; i < files.size(); i++) plan.cd_refs.push_back(d_basename(files[i]));
@@ -1577,11 +1578,12 @@ bool exodos_prepare_zip(const char *zip_path,
 		bool use_mscdex = (!ordered_cds.empty()) && d_iso_has_mac_collision(ordered_cds[0]);
 
 		// Generate exact per-game CONFIG.SYS driven by dosbox.conf
-		// Exclude C000-C7FF (32 KB S3 Trio64 VGA BIOS) and CE00-CFFF (MiSTer HPS shared mailbox).
-		// EMM386 automatically scans E000-EFFF (+28 KB UMB on SeaBIOS, +64 KB on MiSTer z486!).
-		// For CD-ROM VGA/SVGA games, also include B000-B7FF (+32 KB UMB -> 84 KB total UMB)
-		// so genuine MSCDEX.EXE loads 100% into Upper Memory (0 B conventional -> 624 KB free!).
-		// For non-CD games, leave B000-B7FF free for Monochrome Mode 7 (Frotz/HGG) & Hercules.
+		// Exclude C000-C7FF (32 KB VGA/SVGA BIOS) and CE00-CFFF (MiSTer HPS shared mailbox).
+		// EMM386 automatically scans C800-CDFF (24 KB) and E000-EFFF (+28 KB UMB on SeaBIOS,
+		// +64 KB on MiSTer z486 = 88 KB clean UMB), loading MSCDEX.EXE + TSRs into UMB.
+		// Never use I=B000-B7FF: DOS/4GW & SVGA games (e.g. Need for Speed SE, BioForge,
+		// Hercules/MDA debug consoles, 128 KB VGA window) write directly to B000:0000 and
+		// corrupt UMB-resident MSCDEX/VIDE-CDD if B000-B7FF is mapped as upper memory!
 		// When dosbox.conf sets `ems=false`, skip EMM386.EXE so CPU stays in true real mode.
 		bool has_cd = (!ordered_cds.empty() || !plan.mount_d_subdir.empty());
 		std::string config_sys = "REM eXoDOS Native Direct-ZIP Container\r\n";
@@ -1589,8 +1591,7 @@ bool exodos_prepare_zip(const char *zip_path,
 		if (plan.xms_enabled || plan.ems_enabled) {
 			config_sys += "DEVICE=C:\\" + dos_dir + "\\HIMEM.SYS /TESTMEM:OFF\r\n";
 			if (plan.ems_enabled) {
-				std::string inc_b = (has_cd && plan.machine != "hercules") ? " I=B000-B7FF" : "";
-				config_sys += "DEVICE=C:\\" + dos_dir + "\\EMM386.EXE RAM" + inc_b + " X=C000-C7FF X=CE00-CFFF FRAME=D000\r\n";
+				config_sys += "DEVICE=C:\\" + dos_dir + "\\EMM386.EXE RAM X=C000-C7FF X=CE00-CFFF FRAME=D000\r\n";
 				bool want_umb = plan.umb_enabled || (!plan.xms_enabled && plan.ems_enabled);
 				config_sys += want_umb ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";
 				use_umb = want_umb;

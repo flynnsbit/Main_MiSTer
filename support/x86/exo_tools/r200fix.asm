@@ -45,7 +45,7 @@ pad_depth:      db 0
 pad_stack:      times 4 dw 0
 saved_strat:    dw 0
 saved_link:     db 0
-mz_hdr:         times 28 db 0
+mz_hdr:         times 36 db 0
 
 ; -----------------------------------------------------------------------------
 ; INT 00h handler (Divide Error)
@@ -157,7 +157,7 @@ int21_handler:
         push    cs
         pop     ds
         mov     dx, mz_hdr
-        mov     cx, 28
+        mov     cx, 36
         mov     ah, 0x3F
         pushf
         call    far [cs:old_21_off]
@@ -170,7 +170,27 @@ int21_handler:
         popf
         jc      .no_pad
         cmp     ax, 28
-        jne     .no_pad
+        jb      .no_pad
+
+        ; Exclude non-EXEPACK packers that also have e_crlc==0 & stub at end
+        ; (LZEXE 0.90/0.91 "LZ09"/"LZ91" at +0x1C; PKLITE "PK" at +0x1C/+0x1E/+0x20).
+        ; Padding those unnecessarily steals ~45 KB of conventional RAM (breaks Sierra SCI1 SQ4!).
+        cmp     ax, 30
+        jb      .chk_mz_fields
+        cmp     word [cs:mz_hdr + 28], 0x5A4C   ; "LZ" (LZ09/LZ91)
+        je      .no_pad
+        cmp     word [cs:mz_hdr + 28], 0x4B50   ; "PK"
+        je      .no_pad
+        cmp     ax, 32
+        jb      .chk_mz_fields
+        cmp     word [cs:mz_hdr + 30], 0x4B50   ; "PK" (PKLITE at +0x1E)
+        je      .no_pad
+        cmp     ax, 34
+        jb      .chk_mz_fields
+        cmp     word [cs:mz_hdr + 32], 0x4B50   ; "PK" (PKLITE 1.15+ at +0x20)
+        je      .no_pad
+
+.chk_mz_fields:
 
         ; Inspect MZ header for EXEPACK / encrypted EXEPACK signature:
         ;   [+0]  == 'MZ' (0x5A4D)

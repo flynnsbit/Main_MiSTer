@@ -548,8 +548,11 @@ int x86_load_exowin_zip(const char *filename)
 		active_exo_cd_count++;
 	}
 
-	// Ensure S3 Trio64 & Hard Disk boot for eXoWin3x
-	user_io_status_set("[116:115]", 1);
+	// Auto-select S3 Trio64 (1) for s3trio.drv or S3 Vision864 (2) for s3vsnd.drv, RAM size, & Hard Disk boot
+	uint32_t win_vcard = (res.video_card == 1) ? 1 : 2;
+	user_io_status_set("[116:115]", win_vcard);
+	uint32_t win_ram = (res.memsize_mb > 0 && res.memsize_mb <= 16) ? 2 : (res.memsize_mb > 0 && res.memsize_mb <= 32) ? 3 : 0;
+	user_io_status_set("[62:61]", win_ram);
 	user_io_status_set("[33:32]", 2);
 
 	// Mount isolated C: VHD on IDE 0-0, Disc 1 on IDE 1-0, Floppy (if any) on FDD 0
@@ -561,8 +564,8 @@ int x86_load_exowin_zip(const char *filename)
 		make_mister_rel_path(res.cd_paths[0], config.img_name[4], sizeof(config.img_name[4]));
 	}
 
-	printf("eXoWin3x mounted [%s]: C=%s CD=%s (%d discs, cached=%d)\n",
-	       res.short_name, config.img_name[2], config.img_name[4], res.cd_count, res.cached ? 1 : 0);
+	printf("eXoWin3x mounted [%s]: C=%s CD=%s (%d discs, vcard=%u, cached=%d)\n",
+	       res.short_name, config.img_name[2], config.img_name[4], res.cd_count, win_vcard, res.cached ? 1 : 0);
 
 	x86_init();
 
@@ -995,14 +998,46 @@ void x86_init(int core_start)
 		mem_set(0xA0000, 0x00, 0x20000); // Clear Video RAM
 		mem_set(0xCE000, 0x00, 0x2000);  // Clear shr_rgn
 		// Automatically select matching VGA BIOS ROM for Video Card OSD setting (status[116:115])
+		// Prefer eXoWin3x / eXoDOS directories on SD before HomeDir() so a stale /media/usb0/games/Z486
+		// folder (with only old boot0.rom/boot1.rom) never shadows the S3 VBIOS or updated BIOS ROMs.
+		auto find_x86_rom = [&](const char *fname) -> const char* {
+			static char rom_path[256];
+			const char *dirs[4] = {
+				active_exowin_zip[0] ? "games/eXoWin3x" : NULL,
+				active_exowin_zip[0] ? "games/eXoDOS"   : NULL,
+				home,
+				"games/Z486",
+			};
+			for (int i = 0; i < 4; i++) {
+				if (!dirs[i] || !dirs[i][0]) continue;
+				snprintf(rom_path, sizeof(rom_path), "%s/%s", dirs[i], fname);
+				if (FileExists(rom_path, 0)) return rom_path;
+			}
+			// Fallback: also check eXoWin3x / eXoDOS even before a ZIP is selected
+			const char *extra[2] = { "games/eXoWin3x", "games/eXoDOS" };
+			for (int i = 0; i < 2; i++) {
+				snprintf(rom_path, sizeof(rom_path), "%s/%s", extra[i], fname);
+				if (FileExists(rom_path, 0)) return rom_path;
+			}
+			return user_io_make_filepath(home, fname);
+		};
 		uint32_t vcard = user_io_status_get("[116:115]");
 		const char *vbios_name = "boot1.rom";
-		if (vcard == 1 && FileExists(user_io_make_filepath(home, "s3-trio64.rom"), 0))
-			vbios_name = "s3-trio64.rom";
-		else if (vcard == 2 && FileExists(user_io_make_filepath(home, "s3-vision864.rom"), 0))
-			vbios_name = "s3-vision864.rom";
-		load_rom(user_io_make_filepath(home, vbios_name), 0xC0000); // Video BIOS ROM
-		load_rom(user_io_make_filepath(home, "boot0.rom"), 0xF0000); // BIOS ROM
+		if (vcard == 1)      vbios_name = "s3-trio64.rom";
+		else if (vcard == 2) vbios_name = "s3-vision864.rom";
+		const char *vbios_path = find_x86_rom(vbios_name);
+		if (!FileExists(vbios_path, 0)) vbios_path = find_x86_rom("boot1.rom");
+		load_rom(vbios_path, 0xC0000);                // Video BIOS ROM
+		// z486_MiSTer's OSD "Load Video BIOS" (FC5 / Z486.f5) latches vbios_custom_loaded
+		// and reads the Video BIOS from DDR3 0x30100000 instead of 0x300C0000 across resets.
+		// Mirror the auto-selected VBIOS to 0x30100000 as well so a previously saved Z486.f5
+		// never forces the wrong VBIOS onto ET4000AX, Standard VGA, or S3 Trio64/Vision864 games.
+		if (strcasecmp(user_io_get_core_name(1), "AO486") != 0)
+		{
+			mem_set(0x100000, 0xFF, 0xC000);
+			load_rom(vbios_path, 0x100000);
+		}
+		load_rom(find_x86_rom("boot0.rom"), 0xF0000); // BIOS ROM
 	}
 
 	uint16_t cfg = ide_check();

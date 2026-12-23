@@ -211,6 +211,35 @@ static std::string find_dosbox_conf(const std::string &zip_path,
 	return "";
 }
 
+// Strip DOSBox's `runexit` wrapper (`win runexit <app>` -> `win <app>`).
+// On fast 85 MHz z486 silicon, stub launchers like Sierra's AUTORUN.EXE (3DUP) and ES.EXE
+// (EarthSiege 2) spawn the real game executable and exit immediately before the child finishes
+// loading off CD-ROM, causing RUNEXIT.EXE to call ExitWindows(0,0) prematurely and abort/crash
+// the child game! On MiSTer, leaving Win3.1 open on exit also lets the user return to Program Manager.
+static std::string strip_win_runexit(const std::string &cmd)
+{
+	std::string s = cmd;
+	bool at = (!s.empty() && s[0] == '@');
+	std::string body = trim(at ? s.substr(1) : s);
+	std::string low = to_lower(body);
+	if (low.size() < 4 || !(low.compare(0, 4, "win ") == 0 || low.compare(0, 4, "win\t") == 0))
+		return cmd;
+	size_t p = 4;
+	while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) p++;
+	// Find end of second token
+	size_t q = p;
+	while (q < body.size() && body[q] != ' ' && body[q] != '\t') q++;
+	std::string tok = to_lower(basename_str(body.substr(p, q - p)));
+	if (tok == "runexit" || tok == "runexit.exe") {
+		while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) q++;
+		std::string rest = body.substr(q);
+		if (!rest.empty()) {
+			return (at ? "@win " : "win ") + rest;
+		}
+	}
+	return cmd;
+}
+
 static void parse_dosbox_conf(const std::string &conf_path, const std::string &short_name, DosboxPlan &plan)
 {
 	plan.found_conf = false;
@@ -346,7 +375,7 @@ static void parse_dosbox_conf(const std::string &conf_path, const std::string &s
 			continue;
 		}
 
-		plan.autoexec.push_back(cmd);
+		plan.autoexec.push_back(strip_win_runexit(cmd));
 	}
 }
 
@@ -354,7 +383,8 @@ static void parse_dosbox_conf(const std::string &conf_path, const std::string &s
 // Real-hardware in-memory transforms
 // -----------------------------------------------------------------------------
 
-// Sanitize DOSBox-only `if errorlevel = N` -> `if errorlevel N` for real MS-DOS COMMAND.COM
+// Sanitize DOSBox-only `if errorlevel = N` -> `if errorlevel N` for real MS-DOS COMMAND.COM,
+// and strip `win runexit <app>` -> `win <app>` so stub launchers don't prematurely close Win3.1.
 static std::string sanitize_bat(const std::string &raw)
 {
 	std::string out;
@@ -372,9 +402,42 @@ static std::string sanitize_bat(const std::string &raw)
 				line.erase(p, 1);
 			}
 		}
+		line = strip_win_runexit(line);
 		out += line + "\r\n";
 	}
 	return out;
+}
+
+// Detect required S3 video card from WINDOWS/SYSTEM.INI [boot] display.drv=
+// Returns 1 for S3 Trio64 (s3trio.drv / s3t64.drv), 2 for S3 Vision864 (s3vsnd.drv, default).
+static int detect_system_ini_video_card(const std::string &raw)
+{
+	std::stringstream ss(raw);
+	std::string line;
+	bool in_boot = false;
+	while (std::getline(ss, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		std::string tr = trim(line);
+		if (tr.empty() || tr[0] == ';') continue;
+		if (tr.front() == '[' && tr.back() == ']') {
+			in_boot = (strcasecmp(tr.c_str(), "[boot]") == 0);
+			continue;
+		}
+		if (!in_boot) continue;
+		size_t eq = tr.find('=');
+		if (eq == std::string::npos) continue;
+		std::string key = to_lower(trim(tr.substr(0, eq)));
+		if (key == "display.drv") {
+			std::string val = to_lower(trim(tr.substr(eq + 1)));
+			if (val.find("trio") != std::string::npos ||
+			    val.find("s3t64") != std::string::npos ||
+			    val.find("764") != std::string::npos) {
+				return 1; // S3 Trio64
+			}
+			return 2; // S3 Vision864
+		}
+	}
+	return 2;
 }
 
 // Patch WINDOWS/SYSTEM.INI:
@@ -701,6 +764,8 @@ static bool load_cache_state(const std::string &state_file,
 	out->cd_count = cd_cnt;
 	snprintf(out->floppy_path, sizeof(out->floppy_path), "%s", flp.c_str());
 	out->memsize_mb = atoi(kv["memsize_mb"].c_str());
+	int vc = atoi(kv["video_card"].c_str());
+	out->video_card = (vc == 1 || vc == 2) ? vc : 2;
 	out->boot_hdd_img = (atoi(kv["boot_hdd_img"].c_str()) != 0);
 	out->cached = true;
 	out->ok = true;
@@ -727,6 +792,7 @@ static void save_cache_state(const std::string &state_file,
 	}
 	out << "floppy=" << res.floppy_path << "\n";
 	out << "memsize_mb=" << res.memsize_mb << "\n";
+	out << "video_card=" << res.video_card << "\n";
 	out << "boot_hdd_img=" << (res.boot_hdd_img ? 1 : 0) << "\n";
 }
 
@@ -1199,6 +1265,8 @@ bool exowin_prepare_zip(const char *zip_path,
 		}
 	}
 
+	int detected_vcard = 2; // Default S3 Vision864 (s3vsnd.drv); switches to 1 if s3trio.drv detected
+
 	// 7A. Mode 1: Bootable HDD .img inside zip (e.g. JackAtic/i150_304.img)
 	if (plan.boot_hdd_mode && boot_hdd_entry_idx >= 0) {
 		const ZipEntryInfo &bi = entries[boot_hdd_entry_idx];
@@ -1378,7 +1446,10 @@ bool exowin_prepare_zip(const char *zip_path,
 					return false;
 				}
 				std::string txt((const char *)data.data(), data.size());
-				if (is_sys_ini) txt = patch_system_ini(txt, plan.memsize_mb);
+				if (is_sys_ini) {
+					detected_vcard = detect_system_ini_video_card(txt);
+					txt = patch_system_ini(txt, plan.memsize_mb);
+				}
 				else if (is_win_ini) txt = patch_win_ini(txt);
 				else if (is_bat) txt = sanitize_bat(txt);
 
@@ -1502,6 +1573,7 @@ bool exowin_prepare_zip(const char *zip_path,
 	}
 	snprintf(out->floppy_path, sizeof(out->floppy_path), "%s", floppy_out_path.c_str());
 	out->memsize_mb = plan.memsize_mb;
+	out->video_card = detected_vcard;
 	out->boot_hdd_img = plan.boot_hdd_mode;
 	out->cached = false;
 	out->ok = true;
@@ -1567,8 +1639,8 @@ int main(int argc, char **argv)
 		print_json_str(res.cd_paths[i]);
 	}
 	printf("],\"floppy\":"); print_json_str(res.floppy_path);
-	printf(",\"memsize_mb\":%d,\"cached\":%s,\"boot_hdd_img\":%s}\n",
-	       res.memsize_mb, res.cached ? "true" : "false", res.boot_hdd_img ? "true" : "false");
+	printf(",\"memsize_mb\":%d,\"video_card\":%d,\"cached\":%s,\"boot_hdd_img\":%s}\n",
+	       res.memsize_mb, res.video_card, res.cached ? "true" : "false", res.boot_hdd_img ? "true" : "false");
 	return ok ? 0 : 1;
 }
 
