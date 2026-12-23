@@ -211,33 +211,36 @@ static std::string find_dosbox_conf(const std::string &zip_path,
 	return "";
 }
 
-// Strip DOSBox's `runexit` wrapper (`win runexit <app>` -> `win <app>`).
-// On fast 85 MHz z486 silicon, stub launchers like Sierra's AUTORUN.EXE (3DUP) and ES.EXE
-// (EarthSiege 2) spawn the real game executable and exit immediately before the child finishes
-// loading off CD-ROM, causing RUNEXIT.EXE to call ExitWindows(0,0) prematurely and abort/crash
-// the child game! On MiSTer, leaving Win3.1 open on exit also lets the user return to Program Manager.
-static std::string strip_win_runexit(const std::string &cmd)
+// Patch eXoWin3x's 16-bit NE RUNEXIT.EXE in-memory to skip only USER.ExitWindows(0,0).
+// Why we MUST keep `win runexit <app>` intact instead of stripping `runexit`:
+//   1. When WIN.COM launches a path-qualified app (`win c:\gadget\gadget.exe`), KRNL386.EXE
+//      changes the DOS working directory to the EXE's folder (`C:\GADGET`), breaking CWD-relative
+//      CD games like Gadget (`d: ; cd data ; win runexit c:\gadget\gadget.exe`). Bare `runexit`
+//      preserves the exact DOS CWD (`D:\DATA`) across WinExec().
+//   2. On fast 85 MHz z486 silicon, stub launchers like Sierra's AUTORUN.EXE (3-D Ultra Pinball)
+//      spawn the real game off CD-ROM and exit immediately, causing stock RUNEXIT.EXE to call
+//      USER.7 ExitWindows(0,0) prematurely and kill Win3.1 back to C:\>.
+// Patching `6A 00` -> `EB 09` (`jmp short +9`) right before `push 0; push 0; push 0; call far USER.7`
+// skips ExitWindows(0,0) cleanly straight onto `leave; xor ax, ax` without disturbing the NE reloc!
+static void patch_runexit_no_exitwindows(std::vector<uint8_t> &data)
 {
-	std::string s = cmd;
-	bool at = (!s.empty() && s[0] == '@');
-	std::string body = trim(at ? s.substr(1) : s);
-	std::string low = to_lower(body);
-	if (low.size() < 4 || !(low.compare(0, 4, "win ") == 0 || low.compare(0, 4, "win\t") == 0))
-		return cmd;
-	size_t p = 4;
-	while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) p++;
-	// Find end of second token
-	size_t q = p;
-	while (q < body.size() && body[q] != ' ' && body[q] != '\t') q++;
-	std::string tok = to_lower(basename_str(body.substr(p, q - p)));
-	if (tok == "runexit" || tok == "runexit.exe") {
-		while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) q++;
-		std::string rest = body.substr(q);
-		if (!rest.empty()) {
-			return (at ? "@win " : "win ") + rest;
-		}
+	static const uint8_t kSig[16] = {
+		0x75, 0xE8,                   // jnz wait_loop
+		0x6A, 0x00,                   // push 0
+		0x6A, 0x00,                   // push 0
+		0x6A, 0x00,                   // push 0
+		0x9A, 0xFF, 0xFF, 0x00, 0x00, // call far USER.7 (ExitWindows)
+		0xC9,                         // leave
+		0x31, 0xC0                    // xor ax, ax
+	};
+	if (data.size() < 0x490) return;
+	auto it = std::search(data.begin(), data.end(), kSig, kSig + sizeof(kSig));
+	if (it != data.end()) {
+		size_t pos = (size_t)(it - data.begin());
+		data[pos + 2] = 0xEB; // jmp short +9 -> lands cleanly on 0xC9 (leave)
+		data[pos + 3] = 0x09;
+		printf("EXOWIN: Patched RUNEXIT.EXE ExitWindows jump at 0x%zx (preserving DOS CWD)\n", pos + 2);
 	}
-	return cmd;
 }
 
 static void parse_dosbox_conf(const std::string &conf_path, const std::string &short_name, DosboxPlan &plan)
@@ -375,7 +378,7 @@ static void parse_dosbox_conf(const std::string &conf_path, const std::string &s
 			continue;
 		}
 
-		plan.autoexec.push_back(strip_win_runexit(cmd));
+		plan.autoexec.push_back(cmd);
 	}
 }
 
@@ -402,7 +405,6 @@ static std::string sanitize_bat(const std::string &raw)
 				line.erase(p, 1);
 			}
 		}
-		line = strip_win_runexit(line);
 		out += line + "\r\n";
 	}
 	return out;
@@ -1427,6 +1429,7 @@ bool exowin_prepare_zip(const char *zip_path,
 			bool is_sys_ini = (rel_low == "windows/system.ini");
 			bool is_win_ini = (rel_low == "windows/win.ini");
 			bool is_bat     = ends_with_ci(rel_low, ".bat") && entries[i].uncomp_size < 256 * 1024;
+			bool is_runexit = (rel_low == "runexit.exe" || ends_with_ci(rel_low, "/runexit.exe")) && entries[i].uncomp_size < 512 * 1024;
 			bool is_s3drv   = (rel_low == "windows/system/s3vsnd.drv");
 
 			uint16_t fdate = 0x5D92; // Pinned date matching WinG pre-calc profile (-5D92-)
@@ -1436,7 +1439,25 @@ bool exowin_prepare_zip(const char *zip_path,
 				ftime = 0x0000;
 			}
 
-			if (is_sys_ini || is_win_ini || is_bat) {
+			if (is_runexit) {
+				std::vector<uint8_t> data;
+				if (!extract_zip_entry_to_vec(&game_zip, entries[i].idx, data)) {
+					vhd.close_abort();
+					unlink(c_vhd_tmp.c_str());
+					mz_zip_reader_end(&game_zip);
+					snprintf(out->error, sizeof(out->error), "Extract failed: %s", rel.c_str());
+					return false;
+				}
+				patch_runexit_no_exitwindows(data);
+				if (!vhd.add_file(rel, data.data(), (uint32_t)data.size(), FAT_ATTR_ARCHIVE, fdate, ftime)) {
+					vhd.close_abort();
+					unlink(c_vhd_tmp.c_str());
+					mz_zip_reader_end(&game_zip);
+					snprintf(out->error, sizeof(out->error), "VHD write failed: %s", vhd.last_error().c_str());
+					return false;
+				}
+				done_bytes += entries[i].uncomp_size;
+			} else if (is_sys_ini || is_win_ini || is_bat) {
 				std::vector<uint8_t> data;
 				if (!extract_zip_entry_to_vec(&game_zip, entries[i].idx, data)) {
 					vhd.close_abort();
