@@ -388,6 +388,10 @@ int x86_load_exowin_zip(const char *filename)
 {
 	if (!filename || !filename[0]) return 0;
 
+	// Immediately hold the x86 core in reset while extracting/switching ZIPs so the
+	// previously running DOS/Win3.1 OS cannot read/write VHDs or stall on unserviced IDE I/O.
+	user_io_status_set("[0]", 1);
+
 	char full_zip[1024];
 	snprintf(full_zip, sizeof(full_zip), "%s", getFullPath(filename));
 
@@ -432,6 +436,7 @@ int x86_load_exowin_zip(const char *filename)
 			ProgressMessage(0, 0, 0, 0);
 			InfoMessage(res.error[0] ? res.error : "Failed to prepare eXoDOS ZIP", 5000, "eXoDOS Error");
 			printf("eXoDOS ZIP error: %s\n", res.error);
+			user_io_status_set("[0]", 0);
 			return 0;
 		}
 
@@ -532,6 +537,7 @@ int x86_load_exowin_zip(const char *filename)
 		ProgressMessage(0, 0, 0, 0);
 		InfoMessage(res.error[0] ? res.error : "Failed to prepare eXoWin3x ZIP", 5000, "eXoWin3x Error");
 		printf("eXoWin3x ZIP error: %s\n", res.error);
+		user_io_status_set("[0]", 0);
 		return 0;
 	}
 
