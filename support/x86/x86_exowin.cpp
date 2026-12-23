@@ -1067,6 +1067,7 @@ bool exowin_prepare_zip(const char *zip_path,
 
 	uint64_t total_work_bytes = 0;
 	uint64_t total_c_bytes = 0;
+	std::vector<std::string> empty_dirs;
 	int boot_hdd_entry_idx = -1;
 
 	for (mz_uint i = 0; i < num_files; i++) {
@@ -1083,7 +1084,15 @@ bool exowin_prepare_zip(const char *zip_path,
 		if (rel.empty()) continue;
 
 		bool is_dir = (mz_zip_reader_is_file_a_directory(&game_zip, i) != 0) || (rel.back() == '/');
-		if (is_dir) continue;
+		if (is_dir) {
+			while (!rel.empty() && rel.back() == '/') rel.pop_back();
+			std::string rl = to_lower(rel);
+			if (!rel.empty() && rl != "cd" && !starts_with_ci(rl, "cd/") &&
+			    rl != "floppy" && !starts_with_ci(rl, "floppy/")) {
+				empty_dirs.push_back(rel);
+			}
+			continue;
+		}
 
 		std::string base = basename_str(rel);
 		std::string base_low = to_lower(base);
@@ -1099,13 +1108,15 @@ bool exowin_prepare_zip(const char *zip_path,
 		           ends_with_ci(base, ".iso") || ends_with_ci(base, ".gog") ||
 		           ends_with_ci(base, ".ccd") || ends_with_ci(base, ".sub") ||
 		           cd_ref_set.count(base_low) || cue_referenced_bins.count(base_low)) {
-			// Guard: ignore tiny non-disc .bin files inside WINDOWS/ or game dirs (e.g. font.bin < 1MB not referenced by .cue)
+			// Guard: only treat .bin as a CD track when it lives in cd/ or is explicitly
+			// referenced by dosbox.conf or a .cue file. Never steal game data archives off C:
+			// (e.g. 7th Level C:\7THLEVEL\ARCADE\ARCADE.BIN, C:\7THLEVEL\BEAST\BEAST.BIN)!
 			bool is_cue_or_iso = ends_with_ci(base, ".cue") || ends_with_ci(base, ".iso") ||
 			                     ends_with_ci(base, ".gog") || ends_with_ci(base, ".ccd") ||
 			                     ends_with_ci(base, ".sub") || cd_ref_set.count(base_low) ||
 			                     cue_referenced_bins.count(base_low);
 			bool in_cd_dir = starts_with_ci(rel_low, "cd/");
-			if (is_cue_or_iso || (ends_with_ci(base, ".bin") && (in_cd_dir || st.m_uncomp_size > 2 * 1024 * 1024))) {
+			if (is_cue_or_iso || (ends_with_ci(base, ".bin") && in_cd_dir)) {
 				kind = 1;
 			}
 		} else if (ends_with_ci(base, ".img")) {
@@ -1381,6 +1392,10 @@ bool exowin_prepare_zip(const char *zip_path,
 		}
 		mz_zip_reader_end(&base_zip);
 		vhd.ensure_dir("TMP");
+		// Preserve empty directories from the game archive (e.g. 9: The Last Resort C:\NINE\LR_GAMES\)
+		for (size_t i = 0; i < empty_dirs.size(); i++) {
+			vhd.ensure_dir(empty_dirs[i]);
+		}
 
 		bool has_win_sys   = false;
 		bool wrote_dispdib = false;
@@ -1541,9 +1556,11 @@ bool exowin_prepare_zip(const char *zip_path,
 			"@ECHO OFF\r\n"
 			"SET TEMP=C:\\TMP\r\n"
 			"SET TMP=C:\\TMP\r\n"
+			"SET SOUND=C:\\SB16\r\n"
 			"SET BLASTER=A220 I7 D1 H5 P330 T6\r\n"
+			"SET MIDI=SYNTH:1 MAP:E\r\n"
 			"SET PATH=C:\\;C:\\DOS;C:\\DRIVERS;C:\\WINDOWS\r\n"
-			"IF EXIST C:\\DRIVERS\\SBCTL.EXE C:\\DRIVERS\\SBCTL.EXE >NUL\r\n"
+			"IF EXIST C:\\DRIVERS\\SBCTL.EXE C:\\DRIVERS\\SBCTL.EXE I7 T6 >NUL\r\n"
 			"IF EXIST C:\\DRIVERS\\CTMOUSE.EXE C:\\DRIVERS\\CTMOUSE.EXE /R2 >NUL\r\n";
 
 		if (!ordered_cds.empty()) {

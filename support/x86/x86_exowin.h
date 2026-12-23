@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 #define EXOWIN_MAX_CDS 8
-#define EXOWIN_ENGINE_VER 4
+#define EXOWIN_ENGINE_VER 5
 
 typedef struct {
 	bool ok;
