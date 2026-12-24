@@ -138,7 +138,7 @@ static const char * load_iso_file(drive_t *drv, const char* filename)
 
 	// lead-out track (track 2)
 	drv->track[1].start = drv->track[0].length;
-	drv->track[2].number = 2;
+	drv->track[1].number = 2;
 
 	printf("ISO: mode2 = %d, sectorSize = %d, sectors = %d\n", drv->track[0].mode2, drv->track[0].sectorSize, drv->track[0].length);
 	drv->track_cnt = 2;

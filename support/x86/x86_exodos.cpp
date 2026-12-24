@@ -1552,12 +1552,33 @@ bool exodos_prepare_zip(const char *zip_path,
 
 		// Stream ALL untouched game files directly into C: VHD (zero game patching!)
 		bool has_jemm_ovl = false;
+		bool has_dos4gvm = false;
+		bool has_dos4gw = false;
+		bool has_sierra_sb_drv = false;
 		for (size_t i = 0; i < entries.size(); i++) {
 			if (entries[i].kind != 0) continue;
 			const std::string &rel = entries[i].c_rel;
 			std::string rel_low = d_lower(rel);
-			if (rel_low == "jemm.ovl" || d_ends_with_ci(rel_low, "/jemm.ovl")) {
+			std::string base_low = d_lower(entries[i].base_name);
+			if (base_low == "jemm.ovl") {
 				has_jemm_ovl = true;
+			}
+			if (base_low == "dos4gw.exe" || base_low == "dos4g.exe" ||
+			    base_low == "dos32a.exe" || base_low == "pmodew.exe") {
+				has_dos4gw = true;
+			}
+			if (base_low == "sndblast.drv" || base_low == "sblaster.drv") {
+				has_sierra_sb_drv = true;
+			}
+			if (!has_dos4gvm && d_ends_with_ci(base_low, ".bat") &&
+			    entries[i].size > 0 && entries[i].size <= 8192) {
+				std::vector<uint8_t> bdata;
+				if (d_extract_entry_vec(&game_zip, entries[i].idx, bdata)) {
+					std::string btxt((const char *)bdata.data(), bdata.size());
+					if (d_lower(btxt).find("dos4gvm") != std::string::npos) {
+						has_dos4gvm = true;
+					}
+				}
 			}
 			if (rel_low == "io.sys" || rel_low == "msdos.sys" || rel_low == "command.com" ||
 			    rel_low == "config.sys" || rel_low == "autoexec.bat") {
@@ -1594,13 +1615,25 @@ bool exodos_prepare_zip(const char *zip_path,
 		// Hercules/MDA debug consoles, 128 KB VGA window) write directly to B000:0000 and
 		// corrupt UMB-resident MSCDEX/VIDE-CDD if B000-B7FF is mapped as upper memory!
 		// When dosbox.conf sets `ems=false`, or the game ships Origin's JEMM.OVL (which installs
-		// its own V86/EMS hypervisor and conflicts with EMM386 VCPI per WC4 README), skip EMM386.EXE.
+		// its own V86/EMS hypervisor and conflicts with EMM386 VCPI per WC4 README), or a launch
+		// batch enables DOS/4GW virtual memory (`DOS4GVM`, which stalls in O(N^2) VCPI page-table
+		// scans under EMM386 on 32-64 MB systems while DOSBox runs it cleanly over plain XMS),
+		// skip EMM386.EXE and boot with clean HIMEM.SYS XMS.
 		bool has_cd = (!ordered_cds.empty() || !plan.mount_d_subdir.empty());
+		bool use_ems = plan.ems_enabled && !has_jemm_ovl && !has_dos4gvm;
+		// DOSBox `cycles=auto` runs 16-bit real-mode titles at ~3000 cycles and only boosts to
+		// `cycles=max` on entering protected mode. Real-mode Sierra SCI0/SCI1 SNDBLAST.DRV polls
+		// a fixed 512-iteration loop waiting for the SB DSP IRQ (156 us), which times out at 85 MHz.
+		// Match DOSBox's real-mode `cycles=auto` rate (15 MHz = 5000 cycles) when no 32-bit DOS
+		// extender is bundled.
+		if ((plan.cycles.empty() || plan.cycles == "auto") && has_sierra_sb_drv && !has_dos4gw) {
+			plan.cycles = "5000";
+		}
 		std::string config_sys = "REM eXoDOS Native Direct-ZIP Container\r\n";
 		bool use_umb = false;
 		if (plan.xms_enabled || plan.ems_enabled) {
 			config_sys += "DEVICE=C:\\" + dos_dir + "\\HIMEM.SYS /TESTMEM:OFF\r\n";
-			if (plan.ems_enabled && !has_jemm_ovl) {
+			if (use_ems) {
 				config_sys += "DEVICE=C:\\" + dos_dir + "\\EMM386.EXE RAM X=C000-C7FF X=CE00-CFFF FRAME=D000\r\n";
 				bool want_umb = plan.umb_enabled || (!plan.xms_enabled && plan.ems_enabled);
 				config_sys += want_umb ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";
@@ -1687,7 +1720,7 @@ bool exodos_prepare_zip(const char *zip_path,
 		// Load MSCDEX first so it claims the 32 KB B000-B7FF UMB block cleanly (0 B conventional!)
 		if (has_cd) {
 			char cd_drv[2] = { plan.cd_drive_letter ? plan.cd_drive_letter : 'D', 0 };
-			const char *ems_flag = plan.ems_enabled ? " /E" : "";
+			const char *ems_flag = use_ems ? " /E" : "";
 			(void)use_mscdex;
 			autoexec += std::string(lh_pfx) + "C:\\" + dos_dir + "\\MSCDEX.EXE /D:MSCD001 /L:" + cd_drv + ems_flag + " /M:8 >NUL\r\n";
 		}
