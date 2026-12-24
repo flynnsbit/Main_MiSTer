@@ -1551,10 +1551,14 @@ bool exodos_prepare_zip(const char *zip_path,
 		vhd.ensure_dir(tmp_dir);
 
 		// Stream ALL untouched game files directly into C: VHD (zero game patching!)
+		bool has_jemm_ovl = false;
 		for (size_t i = 0; i < entries.size(); i++) {
 			if (entries[i].kind != 0) continue;
 			const std::string &rel = entries[i].c_rel;
 			std::string rel_low = d_lower(rel);
+			if (rel_low == "jemm.ovl" || d_ends_with_ci(rel_low, "/jemm.ovl")) {
+				has_jemm_ovl = true;
+			}
 			if (rel_low == "io.sys" || rel_low == "msdos.sys" || rel_low == "command.com" ||
 			    rel_low == "config.sys" || rel_low == "autoexec.bat") {
 				done_bytes += entries[i].size;
@@ -1589,13 +1593,14 @@ bool exodos_prepare_zip(const char *zip_path,
 		// Never use I=B000-B7FF: DOS/4GW & SVGA games (e.g. Need for Speed SE, BioForge,
 		// Hercules/MDA debug consoles, 128 KB VGA window) write directly to B000:0000 and
 		// corrupt UMB-resident MSCDEX/VIDE-CDD if B000-B7FF is mapped as upper memory!
-		// When dosbox.conf sets `ems=false`, skip EMM386.EXE so CPU stays in true real mode.
+		// When dosbox.conf sets `ems=false`, or the game ships Origin's JEMM.OVL (which installs
+		// its own V86/EMS hypervisor and conflicts with EMM386 VCPI per WC4 README), skip EMM386.EXE.
 		bool has_cd = (!ordered_cds.empty() || !plan.mount_d_subdir.empty());
 		std::string config_sys = "REM eXoDOS Native Direct-ZIP Container\r\n";
 		bool use_umb = false;
 		if (plan.xms_enabled || plan.ems_enabled) {
 			config_sys += "DEVICE=C:\\" + dos_dir + "\\HIMEM.SYS /TESTMEM:OFF\r\n";
-			if (plan.ems_enabled) {
+			if (plan.ems_enabled && !has_jemm_ovl) {
 				config_sys += "DEVICE=C:\\" + dos_dir + "\\EMM386.EXE RAM X=C000-C7FF X=CE00-CFFF FRAME=D000\r\n";
 				bool want_umb = plan.umb_enabled || (!plan.xms_enabled && plan.ems_enabled);
 				config_sys += want_umb ? "DOS=HIGH,UMB\r\n" : "DOS=HIGH\r\n";

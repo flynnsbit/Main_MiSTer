@@ -6,7 +6,7 @@
 #include <stdbool.h>
 
 #define EXODOS_MAX_DISCS 8
-#define EXODOS_ENGINE_VER 7
+#define EXODOS_ENGINE_VER 8
 
 typedef enum {
 	EXO_KIND_UNKNOWN = 0,
