@@ -1693,7 +1693,7 @@ bool exodos_prepare_zip(const char *zip_path,
 			autoexec += "SET ULTRADIR=C:\\ULTRASND\r\n";
 			autoexec += "IF EXIST C:\\ULTRASND\\ULTRINIT.EXE C:\\ULTRASND\\ULTRINIT.EXE -ej >NUL\r\n";
 		}
-		autoexec += "IF EXIST C:\\" + drv_dir + "\\CTMOUSE.EXE " + std::string(lh_pfx) + "C:\\" + drv_dir + "\\CTMOUSE.EXE /R2 >NUL\r\n";
+		autoexec += "IF EXIST C:\\" + drv_dir + "\\CTMOUSE.EXE " + std::string(lh_pfx) + "C:\\" + drv_dir + "\\CTMOUSE.EXE /P /R2 >NUL\r\n";
 		if (!plan.dos_ver.empty()) {
 			autoexec += "Z:\\VER.COM SET " + plan.dos_ver + "\r\n";
 		}

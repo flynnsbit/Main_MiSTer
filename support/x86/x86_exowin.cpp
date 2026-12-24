@@ -1561,7 +1561,7 @@ bool exowin_prepare_zip(const char *zip_path,
 			"SET MIDI=SYNTH:1 MAP:E\r\n"
 			"SET PATH=C:\\;C:\\DOS;C:\\DRIVERS;C:\\WINDOWS\r\n"
 			"IF EXIST C:\\DRIVERS\\SBCTL.EXE C:\\DRIVERS\\SBCTL.EXE I7 T6 >NUL\r\n"
-			"IF EXIST C:\\DRIVERS\\CTMOUSE.EXE C:\\DRIVERS\\CTMOUSE.EXE /R2 >NUL\r\n";
+			"IF EXIST C:\\DRIVERS\\CTMOUSE.EXE C:\\DRIVERS\\CTMOUSE.EXE /P /R2 >NUL\r\n";
 
 		if (!ordered_cds.empty()) {
 			if (use_mscdex) {

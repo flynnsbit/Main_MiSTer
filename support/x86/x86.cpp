@@ -1175,6 +1175,7 @@ void x86_init(int core_start)
 	if (persist_cmos) x86_cmos_capture();
 
 	x86_share_reset();
+	user_io_reset_ps2_ctl();
 	user_io_status_set("[0]", 0);
 }
 

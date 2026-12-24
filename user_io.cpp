@@ -3164,6 +3164,10 @@ static void mouse_reply(char code)
 }
 
 static uint8_t use_ps2ctl = 0;
+static uint8_t ps2_kbd_cmd = 0;
+static uint8_t ps2_kbd_byte = 0;
+static uint8_t ps2_mouse_cmd = 0;
+static uint8_t ps2_mouse_byte = 0;
 static unsigned long rtc_timer = 0;
 
 static int coldreset_req = 0;
@@ -3172,6 +3176,26 @@ static uint32_t res_timer = 0;
 void user_io_reset_res_timer()
 {
 	res_timer = 0;
+}
+
+void user_io_reset_ps2_ctl()
+{
+	ps2_kbd_cmd = 0;
+	ps2_kbd_byte = 0;
+	ps2_mouse_cmd = 0;
+	ps2_mouse_byte = 0;
+	ps2_kbd_scan_set = 2;
+
+	// Drain any stale host->device PS/2 bytes latched in hps_io's ps2_device
+	// (where has_data==1 would otherwise block subsequent we writes).
+	if (use_ps2ctl && !is_minimig() && !is_archie())
+	{
+		uint8_t kbd_ctl, mouse_ctl;
+		for (int i = 0; i < 4; i++)
+		{
+			if (!user_io_ps2_ctl(&kbd_ctl, &mouse_ctl)) break;
+		}
+	}
 }
 
 void user_io_poll()
@@ -3506,22 +3530,21 @@ void user_io_poll()
 
 		if (ps2ctl & 1)
 		{
-			static uint8_t cmd = 0;
-			static uint8_t byte = 0;
-
 			printf("kbd_ctl = 0x%02X\n", kbd_ctl);
-			if (!byte)
+			if (kbd_ctl == 0xff)
 			{
-				cmd = kbd_ctl;
+				ps2_kbd_byte = 0;
+				ps2_kbd_cmd = 0xff;
+				ps2_kbd_scan_set = 2;
+				kbd_reply(0xFA);
+				kbd_reply(0xAA);
+			}
+			else if (!ps2_kbd_byte)
+			{
+				ps2_kbd_cmd = kbd_ctl;
 
-				switch (cmd)
+				switch (ps2_kbd_cmd)
 				{
-				case 0xff:
-					ps2_kbd_scan_set = 2;
-					kbd_reply(0xFA);
-					kbd_reply(0xAA);
-					break;
-
 				case 0xf2:
 					kbd_reply(0xFA);
 					kbd_reply(0xAB);
@@ -3530,7 +3553,7 @@ void user_io_poll()
 
 				case 0xf0: // scan get/set
 					kbd_reply(0xFA);
-					byte++;
+					ps2_kbd_byte++;
 					break;
 
 				case 0xf6: // set default parameters
@@ -3540,7 +3563,7 @@ void user_io_poll()
 
 				case 0xf3: // set type rate
 					kbd_reply(0xFA);
-					byte++;
+					ps2_kbd_byte++;
 					break;
 
 				case 0xf4:
@@ -3551,7 +3574,7 @@ void user_io_poll()
 
 				case 0xed:
 					kbd_reply(0xFA);
-					byte++;
+					ps2_kbd_byte++;
 					break;
 
 				case 0xee:
@@ -3565,17 +3588,17 @@ void user_io_poll()
 			}
 			else
 			{
-				switch (cmd)
+				switch (ps2_kbd_cmd)
 				{
 				case 0xed:
 					kbd_reply(0xFA);
-					byte = 0;
+					ps2_kbd_byte = 0;
 					if (kbd_ctl & 4) leds |= KBD_LED_CAPS_STATUS;
 					else leds &= ~KBD_LED_CAPS_STATUS;
 					break;
 
 				case 0xf0:
-					byte = 0;
+					ps2_kbd_byte = 0;
 					if (kbd_ctl <= 3)
 					{
 						kbd_reply(0xFA);
@@ -3590,11 +3613,11 @@ void user_io_poll()
 
 				case 0xf3: // set type rate
 					kbd_reply(0xFA);
-					byte = 0;
+					ps2_kbd_byte = 0;
 					break;
 
 				default:
-					byte = 0;
+					ps2_kbd_byte = 0;
 					break;
 				}
 			}
@@ -3602,19 +3625,24 @@ void user_io_poll()
 
 		if (ps2ctl & 2)
 		{
-			static uint8_t cmd = 0;
-			static uint8_t byte = 0;
-
 			printf("mouse_ctl = 0x%02X\n", mouse_ctl);
-			if (!byte)
+			if (mouse_ctl == 0xff)
 			{
-				cmd = mouse_ctl;
-				switch (cmd)
+				ps2_mouse_byte = 0;
+				ps2_mouse_cmd = 0xff;
+				mouse_reply(0xFA);
+				mouse_reply(0xAA);
+				mouse_reply(0x00);
+			}
+			else if (!ps2_mouse_byte)
+			{
+				ps2_mouse_cmd = mouse_ctl;
+				switch (ps2_mouse_cmd)
 				{
 				case 0xe8:
 				case 0xf3:
 					mouse_reply(0xFA);
-					byte++;
+					ps2_mouse_byte++;
 					break;
 
 				case 0xf2:
@@ -3638,12 +3666,6 @@ void user_io_poll()
 					mouse_reply(0x00);
 					break;
 
-				case 0xff:
-					mouse_reply(0xFA);
-					mouse_reply(0xAA);
-					mouse_reply(0x00);
-					break;
-
 				default:
 					mouse_reply(0xFE);
 					break;
@@ -3651,16 +3673,16 @@ void user_io_poll()
 			}
 			else
 			{
-				switch (cmd)
+				switch (ps2_mouse_cmd)
 				{
 				case 0xf3:
 				case 0xe8:
 					mouse_reply(0xFA);
-					byte = 0;
+					ps2_mouse_byte = 0;
 					break;
 
 				default:
-					byte = 0;
+					ps2_mouse_byte = 0;
 					break;
 				}
 			}
