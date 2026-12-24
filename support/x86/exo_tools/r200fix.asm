@@ -79,6 +79,8 @@ int00_handler:
         jb      .chain00
         cmp     ax, 55                  ; standard Borland CRT divisor (55ms)
         je      .fix_div
+        cmp     ax, 100                 ; Apogee/TP 100Hz delay calibration (e.g. Arctic Adventure)
+        je      .fix_div
         ; Also match patched/custom Borland CRT (`not ax; not dx; mov r,imm; div r`)
         cmp     di, 7
         jb      .chain00
@@ -192,25 +194,34 @@ int21_handler:
 
 .chk_mz_fields:
 
-        ; Inspect MZ header for EXEPACK / encrypted EXEPACK signature:
+        ; Inspect MZ header for EXEPACK / encrypted EXEPACK / Pocket Soft .RTLink stub:
         ;   [+0]  == 'MZ' (0x5A4D)
-        ;   [+4]  e_cp <= 300 pages (~150 KB; genuine EXEPACK binaries are small)
+        ;   [+4]  e_cp <= 300 pages (~150 KB; genuine EXEPACK/.RTLink stubs are small)
         ;   [+6]  e_crlc == 0 (packed relocation table inside stub)
-        ;   [+20] e_ip <= 0x0020 (EXEPACK stub entry is 0x0000..0x0012)
-        ;   [+22] 0x0040 <= e_cs <= 0x4000 (unpacker stub at end of image;
-        ;         explicitly excludes negative CS=0xFFF0 COM-in-EXE stubs like _T2.EXE!)
+        ;   EXEPACK: [+20] e_ip <= 0x0020 && 0x0040 <= [+22] e_cs <= 0x4000
+        ;   .RTLink: [+20] e_ip == 0x0071 && 0x0010 <= [+22] e_cs <= 0x4000
+        ;            (e.g. Legend Entertainment s201.exe / Spellcasting 201)
         cmp     word [cs:mz_hdr + 0], 0x5A4D
         jne     .no_pad
         cmp     word [cs:mz_hdr + 4], 300
         ja      .no_pad
         cmp     word [cs:mz_hdr + 6], 0
         jne     .no_pad
+        cmp     word [cs:mz_hdr + 20], 0x0071
+        je      .chk_rtlink_cs
         cmp     word [cs:mz_hdr + 20], 0x0020
         ja      .no_pad
         cmp     word [cs:mz_hdr + 22], 0x0040
         jb      .no_pad
         cmp     word [cs:mz_hdr + 22], 0x4000
         ja      .no_pad
+        jmp     .do_pad
+.chk_rtlink_cs:
+        cmp     word [cs:mz_hdr + 22], 0x0010
+        jb      .no_pad
+        cmp     word [cs:mz_hdr + 22], 0x4000
+        ja      .no_pad
+.do_pad:
 
         ; Force conventional-RAM first-fit while probing lowest free MCB so UMBs
         ; don't fool us into thinking conventional memory is already >= 0x1000!

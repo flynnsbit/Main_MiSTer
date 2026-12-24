@@ -523,11 +523,16 @@ static void parse_exodos_conf(const std::string &conf_path, const std::string &s
 		if (kw == "c:" && plan.autoexec.empty()) continue;
 
 		// Hardware adaptation for dosbox.conf machine=tandy on VGA/S3 hardware:
-		// Maniac Mansion Enhanced's dosbox.conf explicitly passes `@maniac p` (Tandy/PCjr Mode 09h),
-		// which standard VGA BIOSes ignore; switch the dosbox.conf flag to EGA (`e`) while keeping the ZIP untouched.
+		// Maniac Mansion Enhanced (`@maniac p`) and Zak McKracken Enhanced (`@zak prefs`)
+		// explicitly pass Tandy/PCjr Mode 09h (`p`), which standard VGA BIOSes ignore;
+		// switch the dosbox.conf flag to EGA (`e`) while keeping the ZIP untouched.
 		if (plan.machine == "tandy" && kw == "maniac" && args.size() == 2 && d_lower(args[1]) == "p") {
 			cmd = "maniac e";
 			raw_cmd = silent ? "@maniac e" : "maniac e";
+		} else if (plan.machine == "tandy" && kw == "zak" && args.size() >= 2 &&
+		           d_lower(args[1]).find('p') != std::string::npos) {
+			cmd = "zak e";
+			raw_cmd = silent ? "@zak e" : "zak e";
 		}
 
 		// Normalize DOSBox forward slashes in `cd` / `chdir` (e.g. Sleepwal: `@cd ocean.cd/sleep`)

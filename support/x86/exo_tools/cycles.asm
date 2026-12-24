@@ -75,19 +75,21 @@ start:
 .num_done:
     mov byte [saw_num], 1
     ; Map BX to z486 speed_sel
+    ; Note: DOSBox 3000..4999 cycles (~3-5 MIPS) maps to 15 MHz 486SX, not 6 MHz 286,
+    ; so 32-bit DOS/4GW games with cycles=4000 (e.g. Theme Park, Pirates! Gold) stay brisk.
     cmp bx, 40000
     jae .s_full
     cmp bx, 20000
     jae .s_56
     cmp bx, 10000
     jae .s_30
-    cmp bx, 5000
+    cmp bx, 3000
     jae .s_15
-    cmp bx, 2500
+    cmp bx, 1500
     jae .s_6
-    cmp bx, 1200
+    cmp bx, 800
     jae .s_5
-    cmp bx, 600
+    cmp bx, 400
     jae .s_4
     mov byte [speed_val], 0x87  ; 3 MHz
     jmp .apply
